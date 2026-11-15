@@ -623,6 +623,14 @@ void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGr
                 singleproxy["flow"] = x.Flow;
             if(!scv.is_undef())
                 singleproxy["skip-cert-verify"] = scv.get();
+            else if(!x.AllowInsecure.is_undef())
+                singleproxy["skip-cert-verify"] = x.AllowInsecure.get();
+            else
+                singleproxy["skip-cert-verify"] = false;
+            if(!x.UDP.is_undef())
+                singleproxy["udp"] = x.UDP.get();
+            else
+                singleproxy["udp"] = true;
             if(!x.ServerName.empty())
                 singleproxy["servername"] = x.ServerName;
             if(!x.Alpn.empty())
@@ -651,6 +659,7 @@ void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGr
             switch(hash_(x.TransferProtocol))
             {
             case "tcp"_hash:
+                singleproxy["network"] = "tcp";
                 break;
             case "ws"_hash:
                 singleproxy["network"] = x.TransferProtocol;

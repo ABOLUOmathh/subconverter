@@ -1145,6 +1145,7 @@ void explodeTrojan(std::string trojan, Proxy &node)
 void explodeVless(std::string vless, Proxy &node)
 {
     std::string server, port, uuid, addition, group, remark, flow, security, sni, pbk, sid, spx, net, path, fp, e_val, h_val, udp_val, alpn, packet_encoding;
+    tribool scv;
     vless.erase(0, 8);
     string_size pos = vless.rfind('#');
     if(pos != std::string::npos)
@@ -1191,6 +1192,11 @@ void explodeVless(std::string vless, Proxy &node)
     alpn = getUrlArg(addition, "alpn");
     packet_encoding = getUrlArg(addition, "packetEncoding");
     if(packet_encoding.empty()) packet_encoding = getUrlArg(addition, "packet_encoding");
+    if(packet_encoding.empty()) packet_encoding = getUrlArg(addition, "packet-encoding");
+    if(packet_encoding.empty())
+        packet_encoding = "xudp";
+    else if(packet_encoding == "none")
+        packet_encoding = "";
     net = getUrlArg(addition, "type");
     path = urlDecode(getUrlArg(addition, "path"));
     e_val = getUrlArg(addition, "e");
@@ -1217,9 +1223,15 @@ void explodeVless(std::string vless, Proxy &node)
     node.Path = path;
     if(!e_val.empty())
         node.E = (e_val == "1" || e_val == "true");
+    scv = getUrlArg(addition, "allowInsecure");
+    if(scv.is_undef())
+        scv = getUrlArg(addition, "insecure");
+    node.AllowInsecure = scv;
     udp_val = getUrlArg(addition, "udp");
     if(!udp_val.empty())
         node.UDP = (udp_val == "1" || udp_val == "true");
+    else
+        node.UDP = true;
     node.H = h_val;
     node.Group = group.empty() ? VLESS_DEFAULT_GROUP : group;
 }
