@@ -480,9 +480,14 @@ void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGr
                 singleproxy["reality-opts"]["spider-x"] = x.RealitySpiderX;
             if(!x.Flow.empty())
                 singleproxy["flow"] = x.Flow;
+            if(!x.UDP.is_undef())
+                singleproxy["udp"] = x.UDP.get();
+            else
+                singleproxy["udp"] = true;
             switch(hash_(x.TransferProtocol))
             {
             case "tcp"_hash:
+                singleproxy["network"] = "tcp";
                 break;
             case "grpc"_hash:
                 singleproxy["network"] = x.TransferProtocol;
@@ -494,8 +499,6 @@ void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGr
                 singleproxy["ws-opts"]["path"] = x.Path.empty() ? "/" : x.Path;
                 if(!x.Host.empty())
                     singleproxy["ws-opts"]["headers"]["Host"] = x.Host;
-                else if(!x.SNI.empty())
-                    singleproxy["ws-opts"]["headers"]["Host"] = x.SNI;
                 break;
             }
             break;
@@ -2627,7 +2630,8 @@ static rapidjson::Value buildSingBoxTransport(const Proxy& proxy, rapidjson::Mem
                 headers.AddMember("Host", rapidjson::StringRef(proxy.Host.c_str()), allocator);
             if (!proxy.Edge.empty())
                 headers.AddMember("Edge", rapidjson::StringRef(proxy.Edge.c_str()), allocator);
-            transport.AddMember("headers", headers, allocator);
+            if (!headers.ObjectEmpty())
+                transport.AddMember("headers", headers, allocator);
             break;
         }
         case "grpc"_hash:

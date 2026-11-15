@@ -998,11 +998,20 @@ void explodeTrojan(std::string trojan, Proxy &node)
     if(sni.empty())
         sni = getUrlArg(addition, "peer");
     host = getUrlArg(addition, "host");
+    if(host.empty())
+        host = getUrlArg(addition, "obfs-host");
     tfo = getUrlArg(addition, "tfo");
     scv = getUrlArg(addition, "allowInsecure");
     if(scv.is_undef())
         scv = getUrlArg(addition, "insecure");
     group = urlDecode(getUrlArg(addition, "group"));
+
+    tribool udp;
+    std::string udp_str = getUrlArg(addition, "udp");
+    if(!udp_str.empty())
+        udp = (udp_str == "1" || udp_str == "true");
+    else
+        udp = true; // Trojan default is UDP enabled
 
     std::string net_type = getUrlArg(addition, "type");
     if(net_type.empty())
@@ -1011,6 +1020,10 @@ void explodeTrojan(std::string trojan, Proxy &node)
     {
         network = "ws";
         path = getUrlArg(addition, "path");
+        if(path.empty())
+            path = getUrlArg(addition, "obfs-uri");
+        if(path.empty())
+            path = getUrlArg(addition, "uri");
     }
     else if(net_type == "grpc")
     {
@@ -1023,6 +1036,8 @@ void explodeTrojan(std::string trojan, Proxy &node)
     if(getUrlArg(addition, "ws") == "1")
     {
         path = getUrlArg(addition, "wspath");
+        if(path.empty())
+            path = getUrlArg(addition, "path");
         network = "ws";
     }
 
@@ -1050,17 +1065,34 @@ void explodeTrojan(std::string trojan, Proxy &node)
             }
             std::string key = trim(opt.substr(0, eq));
             std::string val = trim(opt.substr(eq + 1));
-            if(key == "obfs" && (val == "websocket" || val == "ws"))
+            if(val.find('%') != std::string::npos)
+                val = urlDecode(val);
+
+            if((key == "obfs" || key == "mode") && (val == "websocket" || val == "ws"))
                 network = "ws";
-            else if(key == "path" && path.empty())
+            else if(key == "websocket" && (val == "1" || val == "true"))
+                network = "ws";
+            else if((key == "path" || key == "obfs-uri" || key == "uri") && path.empty())
                 path = val;
-            else if((key == "host" || key == "obfs-host") && host.empty())
+            else if((key == "host" || key == "obfs-host") && host.empty() && !val.empty())
                 host = val;
+            else if((key == "peer" || key == "sni") && sni.empty() && !val.empty())
+                sni = val;
+            else if((key == "allowInsecure" || key == "insecure" || key == "skip-cert-verify") && scv.is_undef())
+                scv = (val == "1" || val == "true");
+            else if(key == "udp" && udp.is_undef())
+                udp = (val == "1" || val == "true");
         }
     }
 
     if(path.empty())
         path = getUrlArg(addition, "path");
+    if(path.empty())
+        path = getUrlArg(addition, "obfs-uri");
+    if(path.empty())
+        path = getUrlArg(addition, "uri");
+    if(path.empty())
+        path = getUrlArg(addition, "wspath");
     if(path.substr(0, 3) == "%2F" || path.find('%') != std::string::npos)
         path = urlDecode(path);
 
@@ -1069,8 +1101,7 @@ void explodeTrojan(std::string trojan, Proxy &node)
     if(group.empty())
         group = TROJAN_DEFAULT_GROUP;
 
-    std::string target_host = host.empty() ? sni : host;
-    trojanConstruct(node, group, remark, server, port, psk, network, target_host, path, true, tribool(), tfo, scv);
+    trojanConstruct(node, group, remark, server, port, psk, network, host, path, true, udp, tfo, scv);
     if(!sni.empty())
     {
         node.SNI = sni;
@@ -1081,10 +1112,7 @@ void explodeTrojan(std::string trojan, Proxy &node)
         node.SNI = host;
         node.ServerName = host;
     }
-    if(!host.empty())
-        node.Host = host;
-    else if(!sni.empty())
-        node.Host = sni;
+    node.Host = host;
 
     std::string pbk = getUrlArg(addition, "pbk");
     if(pbk.empty()) pbk = getUrlArg(addition, "public-key");
