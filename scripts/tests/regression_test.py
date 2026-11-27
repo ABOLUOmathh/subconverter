@@ -301,6 +301,10 @@ def main():
     args = parser.parse_args()
 
     assert_true(yaml is not None, "PyYAML is required to run regression tests")
+    binary_path = os.path.abspath(args.binary)
+    base_dir_path = os.path.abspath(args.base_dir)
+    sing_box_path = os.path.abspath(args.sing_box) if args.sing_box else ""
+    dump_dir_path = os.path.abspath(args.dump_dir) if args.dump_dir else ""
 
     state = FixtureState()
     mock_port = pick_free_port()
@@ -327,7 +331,7 @@ def main():
 
     try:
         workdir = os.path.join(tmpdir, "work")
-        shutil.copytree(args.base_dir, workdir)
+        shutil.copytree(base_dir_path, workdir, ignore=shutil.ignore_patterns("subconverter", "subconverter.exe"))
         # Write lightweight offline pref.ini referencing local rulesets only
         pref_ini = os.path.join(workdir, "pref.ini")
         with open(pref_ini, "w", encoding="utf-8") as f:
@@ -390,7 +394,7 @@ def main():
         log_file = open(log_path, "w", encoding="utf-8")
         if args.container_image:
             bin_copy = os.path.join(workdir, "subconverter")
-            shutil.copy2(args.binary, bin_copy)
+            shutil.copy2(binary_path, bin_copy)
             os.chmod(bin_copy, 0o755)
             cmd = [
                 "podman", "run", "--rm",
@@ -403,7 +407,7 @@ def main():
                 "/runtime/subconverter", "-f", "/runtime/pref.ini",
             ]
         else:
-            cmd = [args.binary, "-f", pref_ini]
+            cmd = [binary_path, "-f", pref_ini]
         proc = subprocess.Popen(
             cmd,
             cwd=workdir,
@@ -474,15 +478,15 @@ def main():
             assert_true(eps["WARP WireGuard"]["peers"][0]["reserved"] == [139, 184, 125], "WireGuard singbox reserved ints mismatch")
             assert_true("rule_set" in sb_cfg["route"] and len(sb_cfg["route"]["rule_set"]) >= 4, "route.rule_set missing")
 
-            if args.dump_dir:
-                os.makedirs(args.dump_dir, exist_ok=True)
-                with open(os.path.join(args.dump_dir, f"singbox_{idx}.json"), "w", encoding="utf-8") as df:
+            if dump_dir_path:
+                os.makedirs(dump_dir_path, exist_ok=True)
+                with open(os.path.join(dump_dir_path, f"singbox_{idx}.json"), "w", encoding="utf-8") as df:
                     df.write(sb_body)
-            if args.sing_box:
+            if sing_box_path:
                 chk_path = os.path.join(tmpdir, f"sb_{idx}.json")
                 with open(chk_path, "w", encoding="utf-8") as cf:
                     cf.write(sb_body)
-                chk = subprocess.run([args.sing_box, "check", "-c", chk_path], capture_output=True, text=True)
+                chk = subprocess.run([sing_box_path, "check", "-c", chk_path], capture_output=True, text=True)
                 assert_true(chk.returncode == 0, f"sing-box check[{idx}] failed: {chk.stderr}\n{chk.stdout}")
 
         # 4. Mixed & single URI round-trip (IPv6 + encoding + os:// + heysocks://)
@@ -504,11 +508,11 @@ def main():
         assert_true(len(rt_clash["proxies"]) == 8, f"expected 8 round-tripped proxies, got {len(rt_clash['proxies'])}")
         st_rt_sb, _, rt_sb_body = http_get(f"{base_url}/sub?target=singbox&url={rt_src}")
         assert_true(st_rt_sb == 200, f"roundtrip singbox failed: {st_rt_sb}")
-        if args.sing_box:
+        if sing_box_path:
             rt_sb_path = os.path.join(tmpdir, "sb_uri_roundtrip.json")
             with open(rt_sb_path, "w", encoding="utf-8") as cf:
                 cf.write(rt_sb_body)
-            chk_rt = subprocess.run([args.sing_box, "check", "-c", rt_sb_path], capture_output=True, text=True)
+            chk_rt = subprocess.run([sing_box_path, "check", "-c", rt_sb_path], capture_output=True, text=True)
             assert_true(chk_rt.returncode == 0, f"URI roundtrip sing-box check failed: {chk_rt.stderr}\n{chk_rt.stdout}")
 
         # 5. OneSocks and HeySocks standalone targets + Surge/Loon/QuanX
