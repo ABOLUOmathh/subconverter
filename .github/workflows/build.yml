@@ -1,7 +1,7 @@
 name: GitHub CI
 on: 
   push:
-    branches: [ master ]
+    branches: [ master, custom-dev ]
     tags:
       - '**'
   workflow_dispatch:
@@ -60,19 +60,15 @@ jobs:
           DOCKER_OPTS="--platform ${{ matrix.docker_platform }}"
         fi
         docker run --rm $DOCKER_OPTS -v $GITHUB_WORKSPACE:/root/workdir alpine:${{ matrix.alpine_version }} /bin/sh -c "apk add bash git nodejs npm && cd /root/workdir && chmod +x scripts/build.alpine.release.sh && bash scripts/build.alpine.release.sh"
+    - name: Run Offline Regression Tests
+      if: ${{ matrix.arch == 'amd64' }}
+      run: |
+        python3 -c "import yaml" 2>/dev/null || (sudo apt-get update && sudo apt-get install -y python3-yaml)
+        python3 scripts/tests/regression_test.py --binary subconverter/subconverter --base-dir subconverter
     - uses: actions/upload-artifact@v7
       with:
         name: ${{ matrix.artifact }}
         path: subconverter/
-    - name: Package Release
-      if: ${{ github.event_name != 'pull_request' && startsWith(github.ref, 'refs/tags/') }}
-      run: tar czf ${{ matrix.artifact }}.tar.gz subconverter
-    - name: Draft Release
-      if: ${{ github.event_name != 'pull_request' && startsWith(github.ref, 'refs/tags/') }}
-      uses: softprops/action-gh-release@v3
-      with:
-        files: ${{ matrix.artifact }}.tar.gz
-        draft: true
 
   macos_build:
     strategy:
@@ -103,15 +99,6 @@ jobs:
       with:
         name: ${{ matrix.artifact }}
         path: subconverter/
-    - name: Package Release
-      if: ${{ github.event_name != 'pull_request' && startsWith(github.ref, 'refs/tags/') }}
-      run: tar czf ${{ matrix.artifact }}.tar.gz subconverter
-    - name: Draft Release
-      if: ${{ github.event_name != 'pull_request' && startsWith(github.ref, 'refs/tags/') }}
-      uses: softprops/action-gh-release@v3
-      with:
-        files: ${{ matrix.artifact }}.tar.gz
-        draft: true
 
   windows_build:
     strategy:
@@ -158,12 +145,40 @@ jobs:
       with:
         name: ${{ matrix.artifact }}
         path: subconverter/
-    - name: Package Release
-      if: ${{ github.event_name != 'pull_request' && startsWith(github.ref, 'refs/tags/') }}
-      run: 7z a ${{ matrix.artifact }}.7z subconverter/
-    - name: Draft Release
-      if: ${{ github.event_name != 'pull_request' && startsWith(github.ref, 'refs/tags/') }}
+
+  release:
+    if: ${{ github.event_name != 'pull_request' && startsWith(github.ref, 'refs/tags/') }}
+    needs: [linux_build, macos_build, windows_build]
+    runs-on: ubuntu-latest
+    name: Publish GitHub Release
+    steps:
+    - name: Download Artifacts
+      uses: actions/download-artifact@v8
+      with:
+        path: artifacts
+    - name: Package Release Archives
+      run: |
+        mkdir -p release_assets
+        for dir in artifacts/subconverter_*; do
+          name=$(basename "$dir")
+          case "$name" in
+            subconverter_win*)
+              rm -rf staging && mkdir -p staging/subconverter
+              cp -a "$dir"/. staging/subconverter/
+              (cd staging && 7z a "../release_assets/${name}.7z" subconverter)
+              ;;
+            *)
+              rm -rf staging && mkdir -p staging/subconverter
+              cp -a "$dir"/. staging/subconverter/
+              chmod +rx staging/subconverter/subconverter || true
+              tar -C staging -czf "release_assets/${name}.tar.gz" subconverter
+              ;;
+          esac
+        done
+        ls -lh release_assets
+    - name: Publish Release
       uses: softprops/action-gh-release@v3
       with:
-        files: ${{ matrix.artifact }}.7z
-        draft: true
+        files: release_assets/*
+        draft: false
+        generate_release_notes: true
