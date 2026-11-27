@@ -127,18 +127,18 @@ struct Proxy
 
     String Ports;
     String Up;
-    uint32_t UpSpeed;
+    uint32_t UpSpeed = 0;
     String Down;
-    uint32_t DownSpeed;
+    uint32_t DownSpeed = 0;
     String AuthStr;
     String SNI;
     String Fingerprint;
     String Ca;
     String CaStr;
-    uint32_t RecvWindowConn;
-    uint32_t RecvWindow;
+    uint32_t RecvWindowConn = 0;
+    uint32_t RecvWindow = 0;
     tribool DisableMtuDiscovery;
-    uint32_t HopInterval;
+    uint32_t HopInterval = 0;
     StringArray Alpn;
 
     uint32_t CWND = 0;

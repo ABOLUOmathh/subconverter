@@ -1,8 +1,11 @@
-#include <string>
+#include <algorithm>
+#include <cctype>
 #include <map>
+#include <string>
 
 #include "utils/base64/base64.h"
 #include "utils/ini_reader/ini_reader.h"
+#include "utils/logger.h"
 #include "utils/network.h"
 #include "utils/rapidjson_extra.h"
 #include "utils/regexp.h"
@@ -12,6 +15,76 @@
 #include "utils/yamlcpp_extra.h"
 #include "config/proxy.h"
 #include "subparser.h"
+
+namespace {
+
+std::string stripHostBrackets(std::string host)
+{
+    host = trim(host);
+    if(host.size() >= 2 && host.front() == '[' && host.back() == ']')
+        return host.substr(1, host.size() - 2);
+    return host;
+}
+
+uint32_t parseBandwidthMbps(const std::string &raw)
+{
+    std::string trimmed = toLower(trim(raw));
+    if(trimmed.empty())
+        return 0;
+    double value = 0.0;
+    try
+    {
+        size_t idx = 0;
+        value = std::stod(trimmed, &idx);
+        if(value <= 0.0)
+            return 0;
+        std::string unit = trim(trimmed.substr(idx));
+        if(startsWith(unit, "g"))
+            value *= 1000.0;
+        else if(startsWith(unit, "k"))
+            value /= 1000.0;
+        return value >= 1.0 ? static_cast<uint32_t>(value + 0.5) : 1U;
+    }
+    catch(...)
+    {
+        return static_cast<uint32_t>(std::max(0, to_int(raw, 0)));
+    }
+}
+
+bool splitHostPort(const std::string &hostport, std::string &host, std::string &port)
+{
+    std::string s = trim(hostport);
+    if(s.empty())
+        return false;
+    if(s.front() == '[')
+    {
+        size_t close = s.find(']');
+        if(close == std::string::npos || close + 2 > s.size() || s[close + 1] != ':')
+            return false;
+        host = s.substr(1, close - 1);
+        port = s.substr(close + 2);
+    }
+    else
+    {
+        size_t colon = s.rfind(':');
+        if(colon == std::string::npos || colon == 0 || colon + 1 >= s.size())
+            return false;
+        host = s.substr(0, colon);
+        port = s.substr(colon + 1);
+    }
+    return !host.empty() && !port.empty() && std::all_of(port.begin(), port.end(), [](unsigned char ch) { return std::isdigit(ch); });
+}
+
+bool parseUserInfoHostPort(const std::string &uri, std::string &userinfo, std::string &host, std::string &port)
+{
+    size_t at = uri.rfind('@');
+    if(at == std::string::npos)
+        return false;
+    userinfo = uri.substr(0, at);
+    return splitHostPort(uri.substr(at + 1), host, port);
+}
+
+} // namespace
 
 using namespace rapidjson;
 using namespace rapidjson_ext;
@@ -30,7 +103,7 @@ void commonConstruct(Proxy &node, ProxyType type, const std::string &group, cons
     node.Type = type;
     node.Group = group;
     node.Remark = remarks;
-    node.Hostname = server;
+    node.Hostname = stripHostBrackets(server);
     node.UnderlyingProxy = underlying_proxy;
     node.Port = to_int(port);
     node.UDP = udp;
@@ -165,29 +238,12 @@ void hysteriaConstruct(
     node.Ports = ports;
     node.Protocol = protocol;
     node.OBFSParam = obfs_protocol;
-    if (!up.empty())
-    {
-        if (up.length() > 4 && up.find("bps") == up.length() - 3)
-        
-            node.Up = up;
-        else if (to_int(up))
-        {
-            node.UpSpeed = to_int(up);
-            node.Up = up + " Mbps";
-        }
-    }
+    node.Up = trim(up);
+    node.UpSpeed = parseBandwidthMbps(up);
     if (!up_speed.empty())
         node.UpSpeed = to_int(up_speed);
-    if (!down.empty())
-    {
-        if (down.length() > 4 && down.find("bps") == down.length() - 3)
-            node.Down = down;
-        else if (to_int(down))
-        {
-            node.DownSpeed = to_int(down);
-            node.Down = down + " Mbps";
-        }
-    }
+    node.Down = trim(down);
+    node.DownSpeed = parseBandwidthMbps(down);
     if (!down_speed.empty())
         node.DownSpeed = to_int(down_speed);
     node.AuthStr = auth_str;
@@ -205,7 +261,7 @@ void hysteriaConstruct(
     node.HopInterval = to_int(hop_interval);
     if (!alpn.empty())
     {
-        node.Alpn = StringArray {alpn};
+        node.Alpn = split(urlDecode(alpn), ",");
     }
 }
 
@@ -234,8 +290,10 @@ void hysteria2Construct(
 ) {
     commonConstruct(node, ProxyType::Hysteria2, group, remarks, server, port, tribool(), tfo, scv, tribool(), underlying_proxy);
     node.TLSSecure = true;
-    node.UpSpeed = to_int(up);
-    node.DownSpeed = to_int(down);
+    node.Up = trim(up);
+    node.Down = trim(down);
+    node.UpSpeed = parseBandwidthMbps(up);
+    node.DownSpeed = parseBandwidthMbps(down);
     node.Ports = ports;
     node.Password = password;
     node.OBFS = obfs;
@@ -244,7 +302,7 @@ void hysteria2Construct(
     node.Fingerprint = fingerprint;
     if (!alpn.empty())
     {
-        node.Alpn = StringArray {alpn};
+        node.Alpn = split(urlDecode(alpn), ",");
     }
     node.Ca = ca;
     node.CaStr = caStr;
@@ -571,7 +629,7 @@ void explodeSS(std::string ss, Proxy &node)
     }
     if(strFind(ss, "@"))
     {
-        if(regGetMatch(ss, "(\\S+?)@(\\S+):(\\d+)", 4, 0, &secret, &server, &port))
+        if(!parseUserInfoHostPort(ss, secret, server, port))
             return;
         std::string decoded_secret = urlSafeBase64Decode(secret);
         if(regGetMatch(decoded_secret, "([^:]+?):(.*)", 3, 0, &method, &password))
@@ -582,7 +640,11 @@ void explodeSS(std::string ss, Proxy &node)
     }
     else
     {
-        if(regGetMatch(urlSafeBase64Decode(ss), "(\\S+?):(\\S+)@(\\S+):(\\d+)", 5, 0, &method, &password, &server, &port))
+        std::string decoded = urlSafeBase64Decode(ss);
+        std::string creds;
+        if(!parseUserInfoHostPort(decoded, creds, server, port))
+            return;
+        if(regGetMatch(creds, "([^:]+?):(.*)", 3, 0, &method, &password))
             return;
     }
     if(port == "0")
@@ -745,12 +807,12 @@ void explodeSSConf(std::string content, std::vector<Proxy> &nodes)
         port = GetMember(json[section][i], "server_port");
         if(port == "0")
             continue;
+        server = GetMember(json[section][i], "server");
         if(ps.empty())
             ps = server + ":" + port;
 
         password = GetMember(json[section][i], "password");
         method = GetMember(json[section][i], "method");
-        server = GetMember(json[section][i], "server");
         plugin = GetMember(json[section][i], "plugin");
         pluginopts = GetMember(json[section][i], "plugin_opts");
 
@@ -876,21 +938,17 @@ void explodeSocks(std::string link, Proxy &node)
         link = urlSafeBase64Decode(link.substr(8));
         if(strFind(link, "@"))
         {
-            auto userinfo = split(link, '@');
-            if(userinfo.size() < 2)
+            std::string creds;
+            if(!parseUserInfoHostPort(link, creds, server, port))
                 return;
-            link = userinfo[1];
-            userinfo = split(userinfo[0], ':');
-            if(userinfo.size() < 2)
+            size_t colon = creds.find(':');
+            if(colon == std::string::npos)
                 return;
-            username = userinfo[0];
-            password = userinfo[1];
+            username = creds.substr(0, colon);
+            password = creds.substr(colon + 1);
         }
-        auto arguments = split(link, ':');
-        if(arguments.size() < 2)
+        else if(!splitHostPort(link, server, port))
             return;
-        server = arguments[0];
-        port = arguments[1];
     }
     else if(strFind(link, "https://t.me/socks") || strFind(link, "tg://socks")) //telegram style socks link
     {
@@ -989,17 +1047,18 @@ void explodeTrojan(std::string trojan, Proxy &node)
         trojan.erase(pos);
     }
 
-    if(regGetMatch(trojan, "(.*?)@(.*):(.*)", 4, 0, &psk, &server, &port))
+    if(!parseUserInfoHostPort(trojan, psk, server, port))
         return;
     if(port == "0" || port.empty())
         return;
+    psk = urlDecode(psk);
 
-    sni = getUrlArg(addition, "sni");
+    sni = urlDecode(getUrlArg(addition, "sni"));
     if(sni.empty())
-        sni = getUrlArg(addition, "peer");
-    host = getUrlArg(addition, "host");
+        sni = urlDecode(getUrlArg(addition, "peer"));
+    host = urlDecode(getUrlArg(addition, "host"));
     if(host.empty())
-        host = getUrlArg(addition, "obfs-host");
+        host = urlDecode(getUrlArg(addition, "obfs-host"));
     tfo = getUrlArg(addition, "tfo");
     scv = getUrlArg(addition, "allowInsecure");
     if(scv.is_undef())
@@ -1114,19 +1173,19 @@ void explodeTrojan(std::string trojan, Proxy &node)
     }
     node.Host = host;
 
-    std::string pbk = getUrlArg(addition, "pbk");
-    if(pbk.empty()) pbk = getUrlArg(addition, "public-key");
-    if(pbk.empty()) pbk = getUrlArg(addition, "publickey");
-    std::string sid = getUrlArg(addition, "sid");
-    if(sid.empty()) sid = getUrlArg(addition, "short-id");
-    if(sid.empty()) sid = getUrlArg(addition, "shortid");
+    std::string pbk = urlDecode(getUrlArg(addition, "pbk"));
+    if(pbk.empty()) pbk = urlDecode(getUrlArg(addition, "public-key"));
+    if(pbk.empty()) pbk = urlDecode(getUrlArg(addition, "publickey"));
+    std::string sid = urlDecode(getUrlArg(addition, "sid"));
+    if(sid.empty()) sid = urlDecode(getUrlArg(addition, "short-id"));
+    if(sid.empty()) sid = urlDecode(getUrlArg(addition, "shortid"));
     std::string spx = urlDecode(getUrlArg(addition, "spx"));
     if(spx.empty()) spx = urlDecode(getUrlArg(addition, "spider-x"));
     if(spx.empty()) spx = urlDecode(getUrlArg(addition, "spiderx"));
-    std::string fp = getUrlArg(addition, "fp");
-    if(fp.empty()) fp = getUrlArg(addition, "fingerprint");
-    std::string flow = getUrlArg(addition, "flow");
-    std::string alpn = getUrlArg(addition, "alpn");
+    std::string fp = urlDecode(getUrlArg(addition, "fp"));
+    if(fp.empty()) fp = urlDecode(getUrlArg(addition, "fingerprint"));
+    std::string flow = urlDecode(getUrlArg(addition, "flow"));
+    std::string alpn = urlDecode(getUrlArg(addition, "alpn"));
 
     if(!pbk.empty())
         node.RealityPublicKey = pbk;
@@ -1144,7 +1203,7 @@ void explodeTrojan(std::string trojan, Proxy &node)
 
 void explodeVless(std::string vless, Proxy &node)
 {
-    std::string server, port, uuid, addition, group, remark, flow, security, sni, pbk, sid, spx, net, path, fp, e_val, h_val, udp_val, alpn, packet_encoding;
+    std::string server, port, uuid, addition, group, remark, flow, security, sni, host, pbk, sid, spx, net, path, fp, encryption, e_val, h_val, udp_val, alpn, packet_encoding;
     tribool scv;
     vless.erase(0, 8);
     string_size pos = vless.rfind('#');
@@ -1167,10 +1226,11 @@ void explodeVless(std::string vless, Proxy &node)
             vless = decoded;
     }
 
-    if(regGetMatch(vless, "(.*?)@(.*):(.*)", 4, 0, &uuid, &server, &port))
+    if(!parseUserInfoHostPort(vless, uuid, server, port))
         return;
-    if(port == "0")
+    if(port == "0" || port.empty())
         return;
+    uuid = urlDecode(uuid);
 
     if(startsWith(uuid, "auto:"))
         uuid.erase(0, 5);
@@ -1178,40 +1238,48 @@ void explodeVless(std::string vless, Proxy &node)
     if(remark.empty())
         remark = urlDecode(getUrlArg(addition, "remarks"));
 
-    flow = getUrlArg(addition, "flow");
-    security = getUrlArg(addition, "security");
-    sni = getUrlArg(addition, "sni");
+    flow = urlDecode(getUrlArg(addition, "flow"));
+    security = toLower(urlDecode(getUrlArg(addition, "security")));
+    encryption = urlDecode(getUrlArg(addition, "encryption"));
+    sni = urlDecode(getUrlArg(addition, "sni"));
     if(sni.empty())
-        sni = getUrlArg(addition, "peer");
-    fp = getUrlArg(addition, "fp");
-    pbk = getUrlArg(addition, "pbk");
-    sid = getUrlArg(addition, "sid");
+        sni = urlDecode(getUrlArg(addition, "peer"));
+    host = urlDecode(getUrlArg(addition, "host"));
+    fp = urlDecode(getUrlArg(addition, "fp"));
+    if(fp.empty())
+        fp = urlDecode(getUrlArg(addition, "fingerprint"));
+    pbk = urlDecode(getUrlArg(addition, "pbk"));
+    sid = urlDecode(getUrlArg(addition, "sid"));
     spx = urlDecode(getUrlArg(addition, "spx"));
     if(spx.empty()) spx = urlDecode(getUrlArg(addition, "spider-x"));
     if(spx.empty()) spx = urlDecode(getUrlArg(addition, "spiderx"));
-    alpn = getUrlArg(addition, "alpn");
-    packet_encoding = getUrlArg(addition, "packetEncoding");
-    if(packet_encoding.empty()) packet_encoding = getUrlArg(addition, "packet_encoding");
-    if(packet_encoding.empty()) packet_encoding = getUrlArg(addition, "packet-encoding");
+    alpn = urlDecode(getUrlArg(addition, "alpn"));
+    packet_encoding = urlDecode(getUrlArg(addition, "packetEncoding"));
+    if(packet_encoding.empty()) packet_encoding = urlDecode(getUrlArg(addition, "packet_encoding"));
+    if(packet_encoding.empty()) packet_encoding = urlDecode(getUrlArg(addition, "packet-encoding"));
     if(packet_encoding.empty())
         packet_encoding = "xudp";
     else if(packet_encoding == "none")
         packet_encoding = "";
-    net = getUrlArg(addition, "type");
+    net = urlDecode(getUrlArg(addition, "type"));
     path = urlDecode(getUrlArg(addition, "path"));
-    e_val = getUrlArg(addition, "e");
-    h_val = getUrlArg(addition, "h");
+    if(path.empty() && net == "grpc")
+        path = urlDecode(getUrlArg(addition, "serviceName"));
+    e_val = urlDecode(getUrlArg(addition, "e"));
+    h_val = urlDecode(getUrlArg(addition, "h"));
     group = urlDecode(getUrlArg(addition, "group"));
 
     node.Type = ProxyType::VLESS;
     node.Remark = remark.empty() ? (server + ":" + port) : remark;
-    node.Hostname = server;
+    node.Hostname = stripHostBrackets(server);
     node.Port = to_int(port, 443);
     node.UserId = uuid;
     node.Flow = flow;
-    node.TLSSecure = (security == "tls" || security == "reality");
+    node.EncryptMethod = encryption;
+    node.TLSSecure = (security == "tls" || security == "reality" || !pbk.empty());
     node.ServerName = sni;
     node.SNI = sni;
+    node.Host = host;
     node.Fingerprint = fp;
     node.RealityPublicKey = pbk;
     node.RealityShortId = sid;
@@ -1257,21 +1325,21 @@ void explodeOneSocks(std::string onesocks, Proxy &node)
         onesocks.erase(pos);
     }
 
-    if(regGetMatch(onesocks, "(.*?)@(.*):(.*)", 4, 0, &password, &server, &port))
+    if(!parseUserInfoHostPort(onesocks, password, server, port))
         return;
-    if(port == "0")
+    if(port == "0" || port.empty())
         return;
 
     password = urlDecode(password);
 
-    cipher = getUrlArg(addition, "cipher");
+    cipher = urlDecode(getUrlArg(addition, "cipher"));
     if(cipher.empty())
         cipher = "aes-128-ctr";
-    padding_len = getUrlArg(addition, "padding");
+    padding_len = urlDecode(getUrlArg(addition, "padding"));
     if(padding_len.empty())
-        padding_len = getUrlArg(addition, "padding_len");
+        padding_len = urlDecode(getUrlArg(addition, "padding_len"));
     if(padding_len.empty())
-        padding_len = getUrlArg(addition, "padding-len");
+        padding_len = urlDecode(getUrlArg(addition, "padding-len"));
 
     uot_val = getUrlArg(addition, "uot");
     if(uot_val.empty())
@@ -1291,22 +1359,19 @@ void explodeOneSocks(std::string onesocks, Proxy &node)
     else
         node.UDP = true;
 
-    e_val = getUrlArg(addition, "e");
-    h_val = getUrlArg(addition, "h");
+    e_val = urlDecode(getUrlArg(addition, "e"));
+    h_val = urlDecode(getUrlArg(addition, "h"));
     group = urlDecode(getUrlArg(addition, "group"));
 
     node.Type = ProxyType::OneSocks;
     node.Remark = remark.empty() ? (server + ":" + port) : remark;
-    node.Hostname = server;
+    node.Hostname = stripHostBrackets(server);
     node.Port = to_int(port, 8388);
     node.Password = password;
     node.EncryptMethod = cipher;
     node.PaddingLen = padding_len;
     if(!e_val.empty())
         node.E = (e_val == "1" || e_val == "true");
-    udp_val = getUrlArg(addition, "udp");
-    if(!udp_val.empty())
-        node.UDP = (udp_val == "1" || udp_val == "true");
     node.H = h_val;
     node.Group = group.empty() ? ONESOCKS_DEFAULT_GROUP : group;
 }
@@ -1334,27 +1399,27 @@ void explodeHeySocks(std::string heysocks, Proxy &node)
         heysocks.erase(pos);
     }
 
-    if(regGetMatch(heysocks, "(.*?)@(.*):(.*)", 4, 0, &password, &server, &port))
+    if(!parseUserInfoHostPort(heysocks, password, server, port))
         return;
-    if(port == "0")
+    if(port == "0" || port.empty())
         return;
 
     password = urlDecode(password);
 
-    cipher = getUrlArg(addition, "cipher");
+    cipher = urlDecode(getUrlArg(addition, "cipher"));
     if(cipher.empty())
         cipher = "aes-128-ctr";
-    padding_len = getUrlArg(addition, "padding");
+    padding_len = urlDecode(getUrlArg(addition, "padding"));
     if(padding_len.empty())
-        padding_len = getUrlArg(addition, "padding_len");
+        padding_len = urlDecode(getUrlArg(addition, "padding_len"));
     if(padding_len.empty())
-        padding_len = getUrlArg(addition, "padding-len");
+        padding_len = urlDecode(getUrlArg(addition, "padding-len"));
 
-    fake_tcp = getUrlArg(addition, "fake-tcp");
-    fake_udp = getUrlArg(addition, "fake-udp");
-    fake_net = getUrlArg(addition, "fake_net");
+    fake_tcp = urlDecode(getUrlArg(addition, "fake-tcp"));
+    fake_udp = urlDecode(getUrlArg(addition, "fake-udp"));
+    fake_net = urlDecode(getUrlArg(addition, "fake_net"));
     if(fake_net.empty())
-        fake_net = getUrlArg(addition, "fake-net");
+        fake_net = urlDecode(getUrlArg(addition, "fake-net"));
 
     uot_val = getUrlArg(addition, "uot");
     if(uot_val.empty())
@@ -1375,13 +1440,13 @@ void explodeHeySocks(std::string heysocks, Proxy &node)
         node.UDP = true;
 
     path = urlDecode(getUrlArg(addition, "path"));
-    e_val = getUrlArg(addition, "e");
-    h_val = getUrlArg(addition, "h");
+    e_val = urlDecode(getUrlArg(addition, "e"));
+    h_val = urlDecode(getUrlArg(addition, "h"));
     group = urlDecode(getUrlArg(addition, "group"));
 
     node.Type = ProxyType::HeySocks;
     node.Remark = remark.empty() ? (server + ":" + port) : remark;
-    node.Hostname = server;
+    node.Hostname = stripHostBrackets(server);
     node.Port = to_int(port, 8388);
     node.Password = password;
     node.EncryptMethod = cipher;
@@ -1392,9 +1457,6 @@ void explodeHeySocks(std::string heysocks, Proxy &node)
     node.Path = path;
     if(!e_val.empty())
         node.E = (e_val == "1" || e_val == "true");
-    udp_val = getUrlArg(addition, "udp");
-    if(!udp_val.empty())
-        node.UDP = (udp_val == "1" || udp_val == "true");
     node.H = h_val;
     node.Group = group.empty() ? HEYSOCKS_DEFAULT_GROUP : group;
 }
@@ -1570,22 +1632,36 @@ void explodeNetch(std::string netch, Proxy &node)
 
 void explodeClash(Node yamlnode, std::vector<Proxy> &nodes)
 {
-    std::string proxytype, ps, server, port, cipher, group, password, underlying_proxy; //common
-    std::string type = "none", id, aid = "0", net = "tcp", path, host, edge, tls, sni; //vmess
-    std::string plugin, pluginopts, pluginopts_mode, pluginopts_host, pluginopts_mux; //ss
-    std::string protocol, protoparam, obfs, obfsparam; //ssr
-    std::string user; //socks
-    std::string ip, ipv6, private_key, public_key, mtu; //wireguard
-    std::string ports, obfs_protocol, up, up_speed, down, down_speed, auth, auth_str,/* obfs, sni,*/ fingerprint, ca, ca_str, recv_window_conn, recv_window, disable_mtu_discovery, hop_interval, alpn; //hysteria
-    std::string obfs_password, cwnd; //hysteria2
-    std::string flow, pbk, sid, spx, packet_encoding, padding_len, fake_net, e_val, h_val; // custom protocols
-    string_array dns_server;
-    tribool udp, tfo, scv;
     Node singleproxy;
     uint32_t index = nodes.size();
     const std::string section = yamlnode["proxies"].IsDefined() ? "proxies" : "Proxy";
+    auto parseAlpnList = [](const Node &alpnNode, StringArray &out) {
+        if(alpnNode.IsSequence())
+        {
+            out.clear();
+            for(const auto &a : alpnNode)
+                out.emplace_back(safe_as<std::string>(a));
+        }
+        else if(alpnNode.IsDefined() && !alpnNode.IsNull())
+        {
+            std::string alpn_str = safe_as<std::string>(alpnNode);
+            if(!alpn_str.empty())
+                out = split(alpn_str, ",");
+        }
+    };
     for(uint32_t i = 0; i < yamlnode[section].size(); i++)
     {
+        std::string proxytype, ps, server, port, cipher, group, password, underlying_proxy; //common
+        std::string type = "none", id, aid = "0", net = "tcp", path, host, edge, tls, sni; //vmess
+        std::string plugin, pluginopts, pluginopts_mode, pluginopts_host, pluginopts_mux; //ss
+        std::string protocol, protoparam, obfs, obfsparam; //ssr
+        std::string user; //socks
+        std::string ip, ipv6, private_key, public_key, mtu; //wireguard
+        std::string ports, obfs_protocol, up, up_speed, down, down_speed, auth, auth_str, fingerprint, ca, ca_str, recv_window_conn, recv_window, disable_mtu_discovery, hop_interval, alpn; //hysteria
+        std::string obfs_password, cwnd; //hysteria2
+        std::string flow, pbk, sid, spx, packet_encoding, padding_len, fake_net, e_val, h_val; // custom protocols
+        string_array dns_server;
+        tribool udp, tfo, scv;
         Proxy node;
         singleproxy = yamlnode[section][i];
         singleproxy["type"] >>= proxytype;
@@ -1708,8 +1784,6 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes)
                     pluginopts += "host=" + pluginopts_host + ";";
                 if(!path.empty())
                     pluginopts += "path=" + path + ";";
-                if(!pluginopts_mux.empty())
-                    pluginopts += "mux=" + pluginopts_mux + ";";
                 break;
             }
 
@@ -1854,7 +1928,9 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes)
             snellConstruct(node, group, ps, server, port, password, obfs, host, to_int(aid, 0), udp, tfo, scv, underlying_proxy);
             break;
         case "wireguard"_hash:
+        {
             group = WG_DEFAULT_GROUP;
+            std::string client_id_str;
             singleproxy["public-key"] >>= public_key;
             singleproxy["private-key"] >>= private_key;
             singleproxy["dns"] >>= dns_server;
@@ -1862,9 +1938,29 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes)
             singleproxy["preshared-key"] >>= password;
             singleproxy["ip"] >>= ip;
             singleproxy["ipv6"] >>= ipv6;
+            if(singleproxy["reserved"].IsSequence())
+            {
+                string_array res_parts;
+                for(const auto &r : singleproxy["reserved"])
+                    res_parts.emplace_back(safe_as<std::string>(r));
+                client_id_str = join(res_parts, ",");
+            }
+            else if(singleproxy["reserved"].IsDefined())
+            {
+                singleproxy["reserved"] >>= client_id_str;
+            }
 
-            wireguardConstruct(node, group, ps, server, port, ip, ipv6, private_key, public_key, password, dns_server, mtu, "0", "", "", udp, underlying_proxy);
+            wireguardConstruct(node, group, ps, server, port, ip, ipv6, private_key, public_key, password, dns_server, mtu, "0", "", client_id_str, udp, underlying_proxy);
+            if(singleproxy["allowed-ips"].IsSequence())
+            {
+                string_array allowed;
+                for(const auto &ip_item : singleproxy["allowed-ips"])
+                    allowed.emplace_back(safe_as<std::string>(ip_item));
+                if(!allowed.empty())
+                    node.AllowedIPs = join(allowed, ", ");
+            }
             break;
+        }
         case "hysteria"_hash:
             group = HYSTERIA_DEFAULT_GROUP;
             singleproxy["ports"] >>= ports;
@@ -1881,10 +1977,6 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes)
             singleproxy["obfs"] >>= obfs;
             singleproxy["sni"] >>= sni;
             singleproxy["fingerprint"] >>= fingerprint;
-            if (singleproxy["alpn"].IsSequence())
-                singleproxy["alpn"][0] >>= alpn;
-            else
-                singleproxy["alpn"] >>= alpn;
             singleproxy["ca"] >>= ca;
             singleproxy["ca-str"] >>= ca_str;
             singleproxy["recv-window-conn"] >>= recv_window_conn;
@@ -1894,7 +1986,8 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes)
                 singleproxy["disable_mtu_discovery"] >>= disable_mtu_discovery;
             singleproxy["hop-interval"] >>= hop_interval;
 
-            hysteriaConstruct(node, group, ps, server, port, ports, protocol, obfs_protocol, up, up_speed, down, down_speed, auth, auth_str, obfs, sni, fingerprint, ca, ca_str, recv_window_conn, recv_window, disable_mtu_discovery, hop_interval, alpn, tfo, scv, underlying_proxy);
+            hysteriaConstruct(node, group, ps, server, port, ports, protocol, obfs_protocol, up, up_speed, down, down_speed, auth, auth_str, obfs, sni, fingerprint, ca, ca_str, recv_window_conn, recv_window, disable_mtu_discovery, hop_interval, "", tfo, scv, underlying_proxy);
+            parseAlpnList(singleproxy["alpn"], node.Alpn);
             break;
         case "hysteria2"_hash:
             group = HYSTERIA2_DEFAULT_GROUP;
@@ -1908,23 +2001,27 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes)
             singleproxy["obfs-password"] >>= obfs_password;
             singleproxy["sni"] >>= sni;
             singleproxy["fingerprint"] >>= fingerprint;
-            if (singleproxy["alpn"].IsSequence())
-                singleproxy["alpn"][0] >>= alpn;
-            else
-                singleproxy["alpn"] >>= alpn;
             singleproxy["ca"] >>= ca;
             singleproxy["ca-str"] >>= ca_str;
             singleproxy["cwnd"] >>= cwnd;
             singleproxy["hop-interval"] >>= hop_interval;
 
-            hysteria2Construct(node, group, ps, server, port, ports, up, down, password, obfs, obfs_password, sni, fingerprint, alpn, ca, ca_str, cwnd, hop_interval, tfo, scv, underlying_proxy);
+            hysteria2Construct(node, group, ps, server, port, ports, up, down, password, obfs, obfs_password, sni, fingerprint, "", ca, ca_str, cwnd, hop_interval, tfo, scv, underlying_proxy);
+            parseAlpnList(singleproxy["alpn"], node.Alpn);
             break;
         case "anytls"_hash:
             group = ANYTLS_DEFAULT_GROUP;
             singleproxy["password"] >>= password;
             singleproxy["sni"] >>= sni;
+            if(sni.empty())
+                singleproxy["servername"] >>= sni;
+            singleproxy["client-fingerprint"] >>= fingerprint;
+            if(fingerprint.empty())
+                singleproxy["fingerprint"] >>= fingerprint;
 
             anyTLSConstruct(node, group, ps, server, port, password, sni, udp, tfo, scv, underlying_proxy);
+            node.Fingerprint = fingerprint;
+            parseAlpnList(singleproxy["alpn"], node.Alpn);
             break;
         case "tuic"_hash:
             group = TUIC_DEFAULT_GROUP;
@@ -1993,9 +2090,10 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes)
             break;
         case "vless"_hash:
             group = VLESS_DEFAULT_GROUP;
-            flow.clear(); pbk.clear(); sid.clear(); spx.clear(); fingerprint.clear(); e_val.clear(); h_val.clear(); path.clear(); host.clear(); sni.clear(); packet_encoding.clear();
+            flow.clear(); pbk.clear(); sid.clear(); spx.clear(); fingerprint.clear(); e_val.clear(); h_val.clear(); path.clear(); host.clear(); sni.clear(); packet_encoding.clear(); cipher.clear();
             singleproxy["uuid"] >>= id;
             singleproxy["flow"] >>= flow;
+            singleproxy["encryption"] >>= cipher;
             singleproxy["client-fingerprint"] >>= fingerprint;
             if(singleproxy["reality-opts"].IsDefined())
             {
@@ -2030,6 +2128,8 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes)
                 break;
             case "grpc"_hash:
                 singleproxy["grpc-opts"]["grpc-service-name"] >>= path;
+                if(path.empty())
+                    singleproxy["grpc-opts"]["service-name"] >>= path;
                 singleproxy["servername"] >>= host;
                 break;
             case "splithttp"_hash:
@@ -2064,12 +2164,14 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes)
 
             node.Type = ProxyType::VLESS;
             node.Remark = ps;
-            node.Hostname = server;
+            node.Hostname = stripHostBrackets(server);
             node.Port = to_int(port, 443);
             node.UserId = id;
             node.Flow = flow;
+            node.EncryptMethod = cipher;
             node.TLSSecure = (tls == "true" || !pbk.empty());
             node.ServerName = sni.empty() ? host : sni;
+            node.SNI = node.ServerName;
             node.RealityPublicKey = pbk;
             node.RealityShortId = sid;
             node.RealitySpiderX = spx;
@@ -2336,36 +2438,41 @@ void explodeStdHysteria2(std::string hysteria2, Proxy &node) {
     }
 
     if (strFind(hysteria2, "@")) {
-        if (regGetMatch(hysteria2, R"(^(.*?)@(.*)[:](\d+)$)", 4, 0, &password, &add, &port))
+        if (!parseUserInfoHostPort(hysteria2, password, add, port))
             return;
+        password = urlDecode(password);
     } else {
-        password = getUrlArg(addition, "password");
+        password = urlDecode(getUrlArg(addition, "password"));
         if (password.empty())
             return;
-
-        if (!strFind(hysteria2, ":"))
-            return;
-
-        if (regGetMatch(hysteria2, R"(^(.*)[:](\d+)$)", 3, 0, &add, &port))
+        if (!splitHostPort(hysteria2, add, port))
             return;
     }
 
-    ports = getUrlArg(addition, "mport");
+    ports = urlDecode(getUrlArg(addition, "mport"));
     if (ports.empty())
-        ports = getUrlArg(addition, "ports");
+        ports = urlDecode(getUrlArg(addition, "ports"));
     if (ports.empty())
         ports = port;
 
     scv = getUrlArg(addition, "insecure");
-    up = getUrlArg(addition, "up");
-    down = getUrlArg(addition, "down");
-    alpn = getUrlArg(addition, "alpn");
-    obfs = getUrlArg(addition, "obfs");
-    obfs_password = getUrlArg(addition, "obfs-password");
-    sni = getUrlArg(addition, "sni");
-    fingerprint = getUrlArg(addition, "pinSHA256");
+    if (scv.is_undef())
+        scv = getUrlArg(addition, "allowInsecure");
+    up = urlDecode(getUrlArg(addition, "up"));
+    if (up.empty())
+        up = urlDecode(getUrlArg(addition, "upmbps"));
+    down = urlDecode(getUrlArg(addition, "down"));
+    if (down.empty())
+        down = urlDecode(getUrlArg(addition, "downmbps"));
+    alpn = urlDecode(getUrlArg(addition, "alpn"));
+    obfs = urlDecode(getUrlArg(addition, "obfs"));
+    obfs_password = urlDecode(getUrlArg(addition, "obfs-password"));
+    sni = urlDecode(getUrlArg(addition, "sni"));
+    if (sni.empty())
+        sni = urlDecode(getUrlArg(addition, "peer"));
+    fingerprint = urlDecode(getUrlArg(addition, "pinSHA256"));
     if (fingerprint.empty())
-        fingerprint = getUrlArg(addition, "fp");
+        fingerprint = urlDecode(getUrlArg(addition, "fp"));
     if (remarks.empty())
         remarks = add + ":" + port;
 
@@ -2448,7 +2555,7 @@ void explodeHysteria2(std::string hysteria2, Proxy &node) {
 }
 
 void explodeAnyTLS(std::string anytls, Proxy &node) {
-    std::string add, port, password, sni, remarks;
+    std::string add, port, password, sni, fp, alpn, remarks;
     std::string addition;
     tribool udp, scv;
 
@@ -2466,16 +2573,34 @@ void explodeAnyTLS(std::string anytls, Proxy &node) {
         anytls.erase(pos);
     }
 
-    if (regGetMatch(anytls, R"(^(.*?)@(.*)[:](\d+)$)", 4, 0, &password, &add, &port))
+    if (!parseUserInfoHostPort(anytls, password, add, port))
         return;
-    if (port == "0")
+    if (port == "0" || port.empty())
         return;
-    sni = getUrlArg(addition, "sni");
-    udp = getUrlArg(addition, "udp");
+    password = urlDecode(password);
+    sni = urlDecode(getUrlArg(addition, "sni"));
+    if (sni.empty())
+        sni = urlDecode(getUrlArg(addition, "peer"));
+    fp = urlDecode(getUrlArg(addition, "fp"));
+    if (fp.empty())
+        fp = urlDecode(getUrlArg(addition, "client-fingerprint"));
+    alpn = urlDecode(getUrlArg(addition, "alpn"));
+    std::string udp_str = getUrlArg(addition, "udp");
+    if (!udp_str.empty())
+        udp = (udp_str == "1" || udp_str == "true");
+    else
+        udp = true;
     scv = getUrlArg(addition, "insecure");
+    if (scv.is_undef())
+        scv = getUrlArg(addition, "allowInsecure");
     if (remarks.empty())
         remarks = add + ":" + port;
     anyTLSConstruct(node, ANYTLS_DEFAULT_GROUP, remarks, add, port, password, sni, udp, tribool(), scv, "");
+    node.ServerName = sni;
+    if (!fp.empty())
+        node.Fingerprint = fp;
+    if (!alpn.empty())
+        node.Alpn = split(alpn, ",");
 }
 
 void explodeTuic(std::string tuic, Proxy &node) {
@@ -2495,10 +2620,10 @@ void explodeTuic(std::string tuic, Proxy &node) {
     }
 
     if (strFind(tuic, "@")) {
-        if (regGetMatch(tuic, R"(^(.*?)@(.*)[:](\d+)$)", 4, 0, &credentials, &server, &port))
+        if (!parseUserInfoHostPort(tuic, credentials, server, port))
             return;
     } else {
-        if (regGetMatch(tuic, R"(^(.*)[:](\d+)$)", 3, 0, &server, &port))
+        if (!splitHostPort(tuic, server, port))
             return;
     }
     if (port == "0" || port.empty())
@@ -2506,32 +2631,32 @@ void explodeTuic(std::string tuic, Proxy &node) {
 
     string_size colon = credentials.find(':');
     if (colon != std::string::npos) {
-        uuid = credentials.substr(0, colon);
-        password = credentials.substr(colon + 1);
+        uuid = urlDecode(credentials.substr(0, colon));
+        password = urlDecode(credentials.substr(colon + 1));
     } else {
-        uuid = credentials;
-        password = getUrlArg(addition, "password");
+        uuid = urlDecode(credentials);
+        password = urlDecode(getUrlArg(addition, "password"));
         if (password.empty())
-            password = getUrlArg(addition, "token");
+            password = urlDecode(getUrlArg(addition, "token"));
     }
 
-    std::string cc = getUrlArg(addition, "congestion_control");
+    std::string cc = urlDecode(getUrlArg(addition, "congestion_control"));
     if (cc.empty())
-        cc = getUrlArg(addition, "congestion-controller");
+        cc = urlDecode(getUrlArg(addition, "congestion-controller"));
     if (cc.empty())
         cc = "bbr";
 
-    std::string alpn = getUrlArg(addition, "alpn");
+    std::string alpn = urlDecode(getUrlArg(addition, "alpn"));
     if (alpn.empty())
         alpn = "h3";
 
-    std::string sni = getUrlArg(addition, "sni");
+    std::string sni = urlDecode(getUrlArg(addition, "sni"));
     if (sni.empty())
-        sni = getUrlArg(addition, "peer");
+        sni = urlDecode(getUrlArg(addition, "peer"));
 
-    std::string udp_relay_mode = getUrlArg(addition, "udp_relay_mode");
+    std::string udp_relay_mode = urlDecode(getUrlArg(addition, "udp_relay_mode"));
     if (udp_relay_mode.empty())
-        udp_relay_mode = getUrlArg(addition, "udp-relay-mode");
+        udp_relay_mode = urlDecode(getUrlArg(addition, "udp-relay-mode"));
     if (udp_relay_mode.empty())
         udp_relay_mode = "native";
 
@@ -2551,9 +2676,9 @@ void explodeTuic(std::string tuic, Proxy &node) {
     if (disable_sni.is_undef())
         disable_sni = getUrlArg(addition, "disable-sni");
 
-    uint16_t req_timeout = to_int(getUrlArg(addition, "request_timeout"), 8000);
+    uint16_t req_timeout = static_cast<uint16_t>(std::max(0, to_int(getUrlArg(addition, "request_timeout"), 0)));
     if (req_timeout == 0)
-        req_timeout = to_int(getUrlArg(addition, "request-timeout"), 8000);
+        req_timeout = static_cast<uint16_t>(std::max(0, to_int(getUrlArg(addition, "request-timeout"), 0)));
 
     if (remarks.empty())
         remarks = server + ":" + port;
@@ -3598,11 +3723,11 @@ void explode(const std::string &link, Proxy &node)
         explodeNetch(link, node);
     else if(startsWith(link, "trojan://") || startsWith(link, "trojan-go://"))
         explodeTrojan(link, node);
-    else if (strFind(link, "hysteria2://") || strFind(link, "hy2://"))
+    else if (startsWith(link, "hysteria2://") || startsWith(link, "hy2://"))
         explodeHysteria2(link, node);
-    else if (strFind(link, "hysteria://") || strFind(link, "hy://"))
+    else if (startsWith(link, "hysteria://") || startsWith(link, "hy://"))
         explodeHysteria(link, node);
-    else if (strFind(link, "tuic://"))
+    else if (startsWith(link, "tuic://"))
         explodeTuic(link, node);
     else if (startsWith(link, "wireguard://") || startsWith(link, "wg://"))
         explodeWireGuard(link, node);
@@ -3647,9 +3772,7 @@ void explodeSub(std::string sub, std::vector<Proxy> &nodes)
     }
     catch (std::exception &e)
     {
-        //writeLog(0, e.what(), LOG_LEVEL_DEBUG);
-        //ignore
-        throw;
+        writeLog(0, std::string("Clash YAML subscription fallback: ") + e.what(), LOG_LEVEL_DEBUG);
     }
 
     //try to parse as surge configuration

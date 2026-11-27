@@ -13,6 +13,7 @@
 #include "utils/logger.h"
 #include "utils/map_extra.h"
 #include "utils/network.h"
+#include "utils/redact.h"
 #include "utils/regexp.h"
 #include "utils/urlencode.h"
 #include "nodemanip.h"
@@ -162,7 +163,7 @@ int addNodes(std::string link, std::vector<Proxy> &allNodes, int groupID, parse_
             writeLog(LOG_TYPE_INFO, "Parsing subscription data...");
             if(explodeConfContent(strSub, nodes) == 0)
             {
-                writeLog(LOG_TYPE_ERROR, "Invalid subscription: '" + link + "'!");
+                writeLog(LOG_TYPE_ERROR, "Invalid subscription: '" + summarizeUrlForLog(link) + "'!");
                 return -1;
             }
             if(startsWith(strSub, "ssd://"))
@@ -412,7 +413,7 @@ std::string removeEmoji(const std::string &orig_remark)
 {
     char emoji_id[2] = {(char)-16, (char)-97};
     std::string remark = orig_remark;
-    while(true)
+    while(remark.size() >= 4)
     {
         if(remark[0] == emoji_id[0] && remark[1] == emoji_id[1])
             remark.erase(0, 4);

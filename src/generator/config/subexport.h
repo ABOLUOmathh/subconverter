@@ -15,6 +15,26 @@
 #include "utils/yamlcpp_extra.h"
 #include "ruleconvert.h"
 
+struct ProxyProvider
+{
+    std::string name;
+    std::string tag;
+    std::string url;
+    std::string path;
+    uint32_t interval = 3600;
+    bool proxy_direct = true;
+    std::string filter;
+    std::string exclude_filter;
+    int groupId = 0;
+};
+
+struct TargetGenerationStats
+{
+    size_t emitted_nodes = 0;
+    size_t skipped_nodes = 0;
+    string_array skipped_protocols;
+};
+
 struct extra_settings
 {
     bool enable_rule_generator = true;
@@ -41,6 +61,12 @@ struct extra_settings
     std::string clash_proxies_style = "flow";
     std::string clash_proxy_groups_style = "flow";
     bool authorized = false;
+    bool use_proxy_provider = false;
+    std::vector<ProxyProvider> providers;
+    string_array rule_prepend;
+    string_array rule_append;
+    std::string external_rule_error;
+    TargetGenerationStats generation_stats;
 
     extra_settings() = default;
     extra_settings(const extra_settings&) = delete;
@@ -60,6 +86,7 @@ struct extra_settings
 
 std::string proxyToClash(std::vector<Proxy> &nodes, const std::string &base_conf, std::vector<RulesetContent> &ruleset_content_array, const ProxyGroupConfigs &extra_proxy_group, bool clashR, extra_settings &ext);
 void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGroupConfigs &extra_proxy_group, bool clashR, extra_settings &ext);
+std::string dumpClashYaml(const YAML::Node &node);
 std::string proxyToSurge(std::vector<Proxy> &nodes, const std::string &base_conf, std::vector<RulesetContent> &ruleset_content_array, const ProxyGroupConfigs &extra_proxy_group, int surge_ver, extra_settings &ext);
 std::string proxyToMellow(std::vector<Proxy> &nodes, const std::string &base_conf, std::vector<RulesetContent> &ruleset_content_array, const ProxyGroupConfigs &extra_proxy_group, extra_settings &ext);
 void proxyToMellow(std::vector<Proxy> &nodes, INIReader &ini, std::vector<RulesetContent> &ruleset_content_array, const ProxyGroupConfigs &extra_proxy_group, extra_settings &ext);

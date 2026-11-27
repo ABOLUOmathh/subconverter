@@ -4,8 +4,11 @@
 #include <numeric>
 
 #include <yaml-cpp/yaml.h>
+#include <rapidjson/stringbuffer.h>
+#include <rapidjson/writer.h>
 
 #include "config/binding.h"
+#include "generator/config/external_rules.h"
 #include "generator/config/nodemanip.h"
 #include "generator/config/ruleconvert.h"
 #include "generator/config/subexport.h"
@@ -17,6 +20,7 @@
 #include "utils/ini_reader/ini_reader.h"
 #include "utils/logger.h"
 #include "utils/network.h"
+#include "utils/redact.h"
 #include "utils/regexp.h"
 #include "utils/stl_extra.h"
 #include "utils/string.h"
@@ -299,12 +303,232 @@ void checkExternalBase(const std::string &path, std::string &dest)
         dest = path;
 }
 
+namespace
+{
+std::string sanitizeProviderName(const std::string &raw, size_t index, std::vector<std::string> &used_names)
+{
+    std::string base;
+    base.reserve(raw.size());
+    for (unsigned char ch : raw)
+    {
+        if (std::isalnum(ch) || ch == '_' || ch == '-')
+            base.push_back(static_cast<char>(ch));
+        else if (ch == '.' || ch == ' ')
+            base.push_back('_');
+    }
+    if (base.empty())
+        base = "provider_" + std::to_string(index);
+
+    std::string candidate = base;
+    size_t suffix = 2;
+    while (std::find(used_names.begin(), used_names.end(), candidate) != used_names.end())
+        candidate = base + "_" + std::to_string(suffix++);
+    used_names.push_back(candidate);
+    return candidate;
+}
+
+bool parseProviderUrlEntry(const std::string &entry, std::string &out_tag, std::string &out_url, bool &explicit_provider)
+{
+    explicit_provider = false;
+    out_tag.clear();
+    out_url = entry;
+
+    if (startsWith(out_url, "provider:"))
+    {
+        explicit_provider = true;
+        out_url.erase(0, 9);
+    }
+    if (startsWith(out_url, "tag:"))
+    {
+        string_size comma = out_url.find(',');
+        if (comma != std::string::npos)
+        {
+            out_tag = trim(out_url.substr(4, comma - 4));
+            out_url = trim(out_url.substr(comma + 1));
+        }
+    }
+    if (!explicit_provider && startsWith(out_url, "provider:"))
+    {
+        explicit_provider = true;
+        out_url.erase(0, 9);
+    }
+    out_url = trim(out_url);
+    return !out_url.empty();
+}
+
+bool isSafeExternalRuleSource(const std::string &src, bool authorized)
+{
+    if (isLink(src))
+        return true;
+    if (authorized)
+        return fileExist(src);
+    if (startsWith(src, global.basePath) && !strFind(src, "..") && fileExist(src))
+        return true;
+    return false;
+}
+
+bool fetchAndParseExternalRuleSources(const string_array &sources,
+                                      const std::string &param_name,
+                                      const std::string &proxy,
+                                      bool authorized,
+                                      string_array &out_rules,
+                                      std::string &out_error)
+{
+    for (const std::string &raw_src : sources)
+    {
+        std::string src = trim(raw_src);
+        if (src.empty())
+            continue;
+        std::string safe_label = summarizeUrlForLog(src);
+        if (!isSafeExternalRuleSource(src, authorized))
+        {
+            out_error = "Invalid request: external rule source in " + param_name + " is not accessible or blocked: " + safe_label;
+            return false;
+        }
+        std::string content = fetchFile(src, proxy, global.cacheRuleset);
+        ExternalRuleParseResult parsed = parseExternalClashRules(content, safe_label, ClashRuleTypes);
+        if (!parsed.ok)
+        {
+            out_error = parsed.error;
+            return false;
+        }
+        out_rules.insert(out_rules.end(), parsed.rules.begin(), parsed.rules.end());
+    }
+    return true;
+}
+
+std::string buildExplainReportJson(const std::string &requested_target,
+                                   const std::string &resolved_target,
+                                   bool simple_subscription,
+                                   bool upload_requested,
+                                   bool upload_suppressed,
+                                   bool expand_rulesets,
+                                   size_t raw_url_count,
+                                   size_t insert_url_count,
+                                   size_t insert_node_count,
+                                   size_t direct_node_count,
+                                   size_t total_node_count,
+                                   size_t ruleset_count,
+                                   size_t rule_prepend_source_count,
+                                   size_t rule_append_source_count,
+                                   size_t output_bytes,
+                                   const extra_settings &ext)
+{
+    rapidjson::StringBuffer sb;
+    rapidjson::Writer<rapidjson::StringBuffer> writer(sb);
+    writer.StartObject();
+    writer.Key("ok");
+    writer.Bool(true);
+    writer.Key("status_code");
+    writer.Int(200);
+    writer.Key("requested_target");
+    writer.String(requested_target.c_str());
+    writer.Key("target");
+    writer.String(resolved_target.c_str());
+
+    writer.Key("mode");
+    writer.StartObject();
+    writer.Key("simple_subscription");
+    writer.Bool(simple_subscription);
+    writer.Key("proxy_provider");
+    writer.Bool(ext.use_proxy_provider && !ext.providers.empty());
+    writer.Key("nodelist");
+    writer.Bool(ext.nodelist);
+    writer.Key("expand_rulesets");
+    writer.Bool(expand_rulesets);
+    writer.Key("rule_generator");
+    writer.Bool(ext.enable_rule_generator);
+    writer.Key("upload_requested");
+    writer.Bool(upload_requested);
+    writer.Key("upload_suppressed");
+    writer.Bool(upload_suppressed);
+    writer.EndObject();
+
+    writer.Key("inputs");
+    writer.StartObject();
+    writer.Key("raw_url_count");
+    writer.Uint64(raw_url_count);
+    writer.Key("insert_url_count");
+    writer.Uint64(insert_url_count);
+    writer.Key("provider_count");
+    writer.Uint64(ext.providers.size());
+    writer.Key("rule_prepend_source_count");
+    writer.Uint64(rule_prepend_source_count);
+    writer.Key("rule_append_source_count");
+    writer.Uint64(rule_append_source_count);
+    writer.EndObject();
+
+    writer.Key("nodes");
+    writer.StartObject();
+    writer.Key("insert");
+    writer.Uint64(insert_node_count);
+    writer.Key("direct");
+    writer.Uint64(direct_node_count);
+    writer.Key("total");
+    writer.Uint64(total_node_count);
+    writer.Key("generated");
+    writer.Uint64(ext.generation_stats.emitted_nodes);
+    writer.Key("skipped");
+    writer.Uint64(ext.generation_stats.skipped_nodes);
+    writer.Key("skipped_protocols");
+    writer.StartArray();
+    for (const std::string &proto : ext.generation_stats.skipped_protocols)
+        writer.String(proto.c_str());
+    writer.EndArray();
+    writer.EndObject();
+
+    writer.Key("providers");
+    writer.StartArray();
+    for (const ProxyProvider &p : ext.providers)
+    {
+        writer.StartObject();
+        writer.Key("name");
+        writer.String(p.name.c_str());
+        writer.Key("tag");
+        writer.String(p.tag.c_str());
+        std::string source_summary = summarizeUrlForLog(p.url);
+        writer.Key("source_summary");
+        writer.String(source_summary.c_str());
+        writer.Key("path");
+        writer.String(p.path.c_str());
+        writer.Key("interval");
+        writer.Uint(p.interval);
+        writer.Key("proxy_direct");
+        writer.Bool(p.proxy_direct);
+        writer.Key("group_id");
+        writer.Int(p.groupId);
+        writer.Key("filter_present");
+        writer.Bool(!p.filter.empty());
+        writer.Key("exclude_filter_present");
+        writer.Bool(!p.exclude_filter.empty());
+        writer.EndObject();
+    }
+    writer.EndArray();
+
+    writer.Key("rules");
+    writer.StartObject();
+    writer.Key("ruleset_count");
+    writer.Uint64(ruleset_count);
+    writer.Key("external_rule_prepend_count");
+    writer.Uint64(ext.rule_prepend.size());
+    writer.Key("external_rule_append_count");
+    writer.Uint64(ext.rule_append.size());
+    writer.EndObject();
+
+    writer.Key("output_bytes");
+    writer.Uint64(output_bytes);
+    writer.EndObject();
+    return sb.GetString();
+}
+} // namespace
+
 std::string subconverter(RESPONSE_CALLBACK_ARGS)
 {
     auto &argument = request.argument;
     int *status_code = &response.status_code;
 
     std::string argTarget = getUrlArg(argument, "target"), argSurgeVer = getUrlArg(argument, "ver");
+    std::string requestedTarget = argTarget;
     tribool argClashNewField = getUrlArg(argument, "new_name");
     int intSurgeVer = !argSurgeVer.empty() ? to_int(argSurgeVer, 3) : 3;
     if(argTarget == "auto")
@@ -316,6 +540,7 @@ std::string subconverter(RESPONSE_CALLBACK_ARGS)
     {
     case "ss"_hash: case "ssd"_hash: case "ssr"_hash: case "sssub"_hash: case "v2ray"_hash: case "trojan"_hash: case "mixed"_hash:
     case "vless"_hash: case "hysteria"_hash: case "hysteria2"_hash: case "hy2"_hash: case "tuic"_hash: case "wireguard"_hash: case "wg"_hash: case "anytls"_hash:
+    case "onesocks"_hash: case "os"_hash: case "heysocks"_hash: case "hs"_hash:
         lSimpleSubscription = true;
         break;
     case "clash"_hash: case "clashr"_hash: case "surge"_hash: case "quan"_hash: case "quanx"_hash: case "loon"_hash: case "surfboard"_hash: case "mellow"_hash: case "singbox"_hash:
@@ -335,6 +560,8 @@ std::string subconverter(RESPONSE_CALLBACK_ARGS)
     std::string argCustomGroups = urlSafeBase64Decode(getUrlArg(argument, "groups")), argCustomRulesets = urlSafeBase64Decode(getUrlArg(argument, "ruleset")), argExternalConfig = getUrlArg(argument, "config");
     std::string argDeviceID = getUrlArg(argument, "dev_id"), argFilename = getUrlArg(argument, "filename"), argUpdateInterval = getUrlArg(argument, "interval"), argUpdateStrict = getUrlArg(argument, "strict");
     std::string argRenames = getUrlArg(argument, "rename"), argFilterScript = getUrlArg(argument, "filter_script");
+    std::string argProviderInterval = getUrlArg(argument, "provider_interval");
+    std::string argRulePrepend = getUrlArg(argument, "ruleprepend"), argRuleAppend = getUrlArg(argument, "ruleappend");
 
     /// switches with default value
     tribool argUpload = getUrlArg(argument, "upload"), argEmoji = getUrlArg(argument, "emoji"), argAddEmoji = getUrlArg(argument, "add_emoji"), argRemoveEmoji = getUrlArg(argument, "remove_emoji");
@@ -343,6 +570,30 @@ std::string subconverter(RESPONSE_CALLBACK_ARGS)
     tribool argGenClashScript = getUrlArg(argument, "script"), argEnableInsert = getUrlArg(argument, "insert");
     tribool argSkipCertVerify = getUrlArg(argument, "scv"), argFilterDeprecated = getUrlArg(argument, "fdn"), argExpandRulesets = getUrlArg(argument, "expand"), argAppendUserinfo = getUrlArg(argument, "append_info");
     tribool argPrependInsert = getUrlArg(argument, "prepend"), argGenClassicalRuleProvider = getUrlArg(argument, "classic"), argTLS13 = getUrlArg(argument, "tls13");
+    tribool argProxyProvider = getUrlArg(argument, "proxy_provider");
+    if (argProxyProvider.is_undef())
+        argProxyProvider = getUrlArg(argument, "provider");
+    tribool argProviderProxyDirect = getUrlArg(argument, "provider_proxy_direct");
+    tribool argExplain = getUrlArg(argument, "explain");
+    bool explainMode = argExplain.get(false);
+    bool uploadRequested = argUpload.get(false);
+    bool uploadSuppressed = explainMode && uploadRequested;
+    if (explainMode)
+        argUpload = false;
+
+    int providerInterval = global.proxyProviderInterval > 0 ? global.proxyProviderInterval : 3600;
+    if (!argProviderInterval.empty())
+    {
+        int parsedInterval = to_int(argProviderInterval, -1);
+        if (parsedInterval <= 0)
+        {
+            *status_code = 400;
+            return "Invalid provider_interval!";
+        }
+        providerInterval = parsedInterval;
+    }
+    bool providerProxyDirect = argProviderProxyDirect.get(global.proxyProviderDirect);
+    string_array rulePrependSources, ruleAppendSources;
 
     std::string base_content, output_content;
     ProxyGroupConfigs lCustomProxyGroups = global.customProxyGroups;
@@ -484,6 +735,8 @@ std::string subconverter(RESPONSE_CALLBACK_ARGS)
                 lExcludeRemarks = extconf.exclude;
             argAddEmoji.define(extconf.add_emoji);
             argRemoveEmoji.define(extconf.remove_old_emoji);
+            rulePrependSources = extconf.rule_prepend_sources;
+            ruleAppendSources = extconf.rule_append_sources;
         }
     }
     else
@@ -585,6 +838,40 @@ std::string subconverter(RESPONSE_CALLBACK_ARGS)
         }
     }
 
+    if (!argRulePrepend.empty())
+        rulePrependSources = split(argRulePrepend, "|");
+    if (!argRuleAppend.empty())
+        ruleAppendSources = split(argRuleAppend, "|");
+    rulePrependSources.erase(std::remove_if(rulePrependSources.begin(), rulePrependSources.end(), [](const std::string &s) { return trim(s).empty(); }), rulePrependSources.end());
+    ruleAppendSources.erase(std::remove_if(ruleAppendSources.begin(), ruleAppendSources.end(), [](const std::string &s) { return trim(s).empty(); }), ruleAppendSources.end());
+
+    const bool isClashTarget = (argTarget == "clash" || argTarget == "clashr");
+    if (!rulePrependSources.empty() || !ruleAppendSources.empty())
+    {
+        if (rulePrependSources.size() + ruleAppendSources.size() > 16)
+        {
+            *status_code = 400;
+            return "Invalid request: ruleprepend and ruleappend contain more than 16 sources combined.";
+        }
+        if (!isClashTarget)
+        {
+            *status_code = 400;
+            return "Invalid request: ruleprepend and ruleappend are supported only for clash/clashr targets.";
+        }
+        if (ext.nodelist || ext.clash_script)
+        {
+            *status_code = 400;
+            return "Invalid request: ruleprepend and ruleappend cannot be used with list=true or script=true.";
+        }
+        std::string rule_err;
+        if (!fetchAndParseExternalRuleSources(rulePrependSources, "ruleprepend", parseProxy(global.proxyRuleset), authorized, ext.rule_prepend, rule_err) ||
+            !fetchAndParseExternalRuleSources(ruleAppendSources, "ruleappend", parseProxy(global.proxyRuleset), authorized, ext.rule_append, rule_err))
+        {
+            *status_code = 400;
+            return rule_err;
+        }
+    }
+
     /// initialize script runtime
     if(authorized && !global.scriptCleanContext)
     {
@@ -614,6 +901,10 @@ std::string subconverter(RESPONSE_CALLBACK_ARGS)
     parse_set.js_runtime = ext.js_runtime;
     parse_set.js_context = ext.js_context;
 
+    size_t insertUrlCount = 0;
+    size_t rawUrlCount = 0;
+    std::vector<std::string> usedProviderNames;
+
     if(!global.insertUrls.empty() && argEnableInsert)
     {
         groupID = -1;
@@ -621,18 +912,19 @@ std::string subconverter(RESPONSE_CALLBACK_ARGS)
         // Remove empty urls
         urls.erase(std::remove_if(urls.begin(), urls.end(), [](const std::string& str) { return str.empty(); }), urls.end());
         importItems(urls, true);
+        insertUrlCount = urls.size();
         for(std::string &x : urls)
         {
             x = regTrim(x);
-            writeLog(0, "Fetching node data from url '" + x + "'.", LOG_LEVEL_INFO);
+            writeLog(0, "Fetching node data from url '" + summarizeUrlForLog(x) + "'.", LOG_LEVEL_INFO);
             if(addNodes(x, insert_nodes, groupID, parse_set) == -1)
             {
                 if(global.skipFailedLinks)
-                    writeLog(0, "The following link doesn't contain any valid node info: " + x, LOG_LEVEL_WARNING);
+                    writeLog(0, "The following link doesn't contain any valid node info: " + summarizeUrlForLog(x), LOG_LEVEL_WARNING);
                 else
                 {
                     *status_code = 400;
-                    return "The following link doesn't contain any valid node info: " + x;
+                    return "The following link doesn't contain any valid node info: " + summarizeUrlForLog(x);
                 }
             }
             groupID--;
@@ -642,30 +934,66 @@ std::string subconverter(RESPONSE_CALLBACK_ARGS)
     // Remove empty urls
     urls.erase(std::remove_if(urls.begin(), urls.end(), [](const std::string& str) { return str.empty(); }), urls.end());
     importItems(urls, true);
+    rawUrlCount = urls.size();
     groupID = 0;
     for(std::string &x : urls)
     {
         x = regTrim(x);
-        //std::cerr<<"Fetching node data from url '"<<x<<"'."<<std::endl;
-        writeLog(0, "Fetching node data from url '" + x + "'.", LOG_LEVEL_INFO);
+        std::string provider_tag, provider_url;
+        bool explicit_provider = false;
+        parseProviderUrlEntry(x, provider_tag, provider_url, explicit_provider);
+        const bool is_http_sub = isLink(provider_url);
+        if (explicit_provider && (!isClashTarget || ext.nodelist))
+        {
+            *status_code = 400;
+            return "Invalid request: provider: URLs require clash/clashr target without list=true.";
+        }
+        if (explicit_provider || (argProxyProvider.get(false) && isClashTarget && !ext.nodelist && is_http_sub))
+        {
+            if (!is_http_sub)
+            {
+                *status_code = 400;
+                return "Invalid request: provider entry must be an HTTP(S) URL: " + summarizeUrlForLog(provider_url);
+            }
+            ProxyProvider pp;
+            std::string raw_name = !provider_tag.empty() ? provider_tag : (!argGroupName.empty() ? argGroupName : "provider_" + std::to_string(ext.providers.size() + 1));
+            pp.name = sanitizeProviderName(raw_name, ext.providers.size() + 1, usedProviderNames);
+            pp.tag = !provider_tag.empty() ? provider_tag : (!argGroupName.empty() ? argGroupName : pp.name);
+            pp.url = provider_url;
+            pp.path = "./providers/" + pp.name + ".yaml";
+            pp.interval = static_cast<uint32_t>(providerInterval);
+            pp.proxy_direct = providerProxyDirect;
+            pp.groupId = groupID;
+            if (!lIncludeRemarks.empty())
+                pp.filter = join(lIncludeRemarks, "|");
+            if (!lExcludeRemarks.empty())
+                pp.exclude_filter = join(lExcludeRemarks, "|");
+            ext.providers.push_back(std::move(pp));
+            ext.use_proxy_provider = true;
+            groupID++;
+            continue;
+        }
+        writeLog(0, "Fetching node data from url '" + summarizeUrlForLog(x) + "'.", LOG_LEVEL_INFO);
         if(addNodes(x, nodes, groupID, parse_set) == -1)
         {
             if(global.skipFailedLinks)
-                writeLog(0, "The following link doesn't contain any valid node info: " + x, LOG_LEVEL_WARNING);
+                writeLog(0, "The following link doesn't contain any valid node info: " + summarizeUrlForLog(x), LOG_LEVEL_WARNING);
             else
             {
                 *status_code = 400;
-                return "The following link doesn't contain any valid node info: " + x;
+                return "The following link doesn't contain any valid node info: " + summarizeUrlForLog(x);
             }
         }
         groupID++;
     }
     //exit if found nothing
-    if(nodes.empty() && insert_nodes.empty())
+    if(nodes.empty() && insert_nodes.empty() && !(ext.use_proxy_provider && !ext.providers.empty()))
     {
         *status_code = 400;
         return "No nodes were found!";
     }
+    size_t insertNodeCount = insert_nodes.size();
+    size_t directNodeCount = nodes.size();
     if(!subInfo.empty() && argAppendUserinfo.get(global.appendUserinfo))
         response.headers.emplace("Subscription-UserInfo", subInfo);
 
@@ -768,7 +1096,7 @@ std::string subconverter(RESPONSE_CALLBACK_ARGS)
         {
             YAML::Node yamlnode;
             proxyToClash(nodes, yamlnode, dummy_group, argTarget == "clashr", ext);
-            output_content = YAML::Dump(yamlnode);
+            output_content = dumpClashYaml(yamlnode);
         }
         else
         {
@@ -909,6 +1237,20 @@ std::string subconverter(RESPONSE_CALLBACK_ARGS)
         if(argUpload)
             uploadGist("anytls", argUploadPath, output_content, false);
         break;
+    case "onesocks"_hash:
+    case "os"_hash:
+        writeLog(0, "Generate target: OneSocks", LOG_LEVEL_INFO);
+        output_content = proxyToSingle(nodes, 512, ext);
+        if(argUpload)
+            uploadGist("onesocks", argUploadPath, output_content, false);
+        break;
+    case "heysocks"_hash:
+    case "hs"_hash:
+        writeLog(0, "Generate target: HeySocks", LOG_LEVEL_INFO);
+        output_content = proxyToSingle(nodes, 1024, ext);
+        if(argUpload)
+            uploadGist("heysocks", argUploadPath, output_content, false);
+        break;
     case "mixed"_hash:
         writeLog(0, "Generate target: Standard Subscription", LOG_LEVEL_INFO);
         output_content = proxyToSingle(nodes, 0xFFFF, ext);
@@ -990,7 +1332,23 @@ std::string subconverter(RESPONSE_CALLBACK_ARGS)
         *status_code = 500;
         return "Unrecognized target";
     }
+    if (!ext.external_rule_error.empty())
+    {
+        *status_code = 400;
+        return ext.external_rule_error;
+    }
+    if (ext.generation_stats.emitted_nodes == 0 && ext.generation_stats.skipped_nodes == 0 && !nodes.empty())
+        ext.generation_stats.emitted_nodes = nodes.size();
+
     writeLog(0, "Generate completed.", LOG_LEVEL_INFO);
+    if (explainMode)
+    {
+        response.content_type = "application/json;charset=utf-8";
+        return buildExplainReportJson(requestedTarget, argTarget, lSimpleSubscription, uploadRequested, uploadSuppressed,
+                                      argExpandRulesets.get(true), rawUrlCount, insertUrlCount, insertNodeCount,
+                                      directNodeCount, nodes.size(), lRulesetContent.size(), rulePrependSources.size(),
+                                      ruleAppendSources.size(), output_content.size(), ext);
+    }
     if(!argFilename.empty())
         response.headers.emplace("Content-Disposition", "attachment; filename=\"" + argFilename + "\"; filename*=utf-8''" + urlEncode(argFilename));
     return output_content;
@@ -1042,7 +1400,7 @@ std::string surgeConfToClash(RESPONSE_CALLBACK_ARGS)
         *status_code = 400;
         return "Please insert your subscription link instead of clicking the default link.";
     }
-    writeLog(0, "SurgeConfToClash called with url '" + url + "'.", LOG_LEVEL_INFO);
+    writeLog(0, "SurgeConfToClash called with url '" + summarizeUrlForLog(url) + "'.", LOG_LEVEL_INFO);
 
     std::string proxy = parseProxy(global.proxyConfig);
     YAML::Node clash;

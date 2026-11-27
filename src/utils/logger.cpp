@@ -9,6 +9,7 @@
 #include "defer.h"
 #include "lock.h"
 #include "logger.h"
+#include "redact.h"
 
 std::string getTime(int type)
 {
@@ -64,10 +65,11 @@ void writeLog(int type, const std::string &content, int level)
 {
     if(level > global.logLevel)
         return;
+    std::string safe_content = redactSensitiveLogText(content);
     std::lock_guard<std::mutex> lock(log_mutex);
     const char *levels[] = {"[FATL]", "[ERRO]", "[WARN]", "[INFO]", "[DEBG]", "[VERB]"};
     std::cerr<<getTime(2)<<" ["<<getpid()<<" "<<get_thread_name()<<"]"<<levels[level % 6];
-    std::cerr<<" "<<content<<"\n";
+    std::cerr<<" "<<safe_content<<"\n";
 }
 
 

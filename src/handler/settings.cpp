@@ -563,6 +563,11 @@ void readYAMLConf(YAML::Node &node)
         node["advanced"]["async_fetch_ruleset"] >> global.asyncFetchRuleset;
         node["advanced"]["skip_failed_links"] >> global.skipFailedLinks;
     }
+    if (node["proxy_provider"].IsMap())
+    {
+        node["proxy_provider"]["interval"] >> global.proxyProviderInterval;
+        node["proxy_provider"]["proxy_direct"] >> global.proxyProviderDirect;
+    }
     writeLog(0, "Load preference settings in YAML format completed.", LOG_LEVEL_INFO);
 }
 
@@ -778,6 +783,14 @@ void readTOMLConf(toml::value &root)
     else
     {
         global.cacheSubscription = global.cacheConfig = global.cacheRuleset = 0;
+    }
+
+    if (root.contains("proxy_provider"))
+    {
+        const auto &section_pp = toml::find(root, "proxy_provider");
+        find_if_exist(section_pp,
+                      "interval", global.proxyProviderInterval,
+                      "proxy_direct", global.proxyProviderDirect);
     }
 
     writeLog(0, "Load preference settings in TOML format completed.", LOG_LEVEL_INFO);
@@ -1071,6 +1084,13 @@ void readConf()
     ini.get_bool_if_exist("async_fetch_ruleset", global.asyncFetchRuleset);
     ini.get_bool_if_exist("skip_failed_links", global.skipFailedLinks);
 
+    if (ini.section_exist("proxy_provider"))
+    {
+        ini.enter_section("proxy_provider");
+        ini.get_int_if_exist("interval", global.proxyProviderInterval);
+        ini.get_bool_if_exist("proxy_direct", global.proxyProviderDirect);
+    }
+
     writeLog(0, "Load preference settings in INI format completed.", LOG_LEVEL_INFO);
 }
 
@@ -1133,6 +1153,8 @@ int loadExternalYAML(YAML::Node &node, ExternalConfig &ext)
 
     section["include_remarks"] >> ext.include;
     section["exclude_remarks"] >> ext.exclude;
+    section["ruleprepend"] >> ext.rule_prepend_sources;
+    section["ruleappend"] >> ext.rule_append_sources;
 
     if(node["template_args"].IsSequence() && ext.tpl_args != NULL)
     {
@@ -1167,7 +1189,9 @@ int loadExternalTOML(toml::value &root, ExternalConfig &ext)
                   "add_emoji", ext.add_emoji,
                   "remove_old_emoji", ext.remove_old_emoji,
                   "include_remarks", ext.include,
-                  "exclude_remarks", ext.exclude
+                  "exclude_remarks", ext.exclude,
+                  "ruleprepend", ext.rule_prepend_sources,
+                  "ruleappend", ext.rule_append_sources
     );
 
     if(ext.tpl_args != nullptr) operate_toml_kv_table(toml::find_or<std::vector<toml::table>>(root, "template_args", {}), "key", "value",
@@ -1290,6 +1314,10 @@ int loadExternalConfig(std::string &path, ExternalConfig &ext)
         ini.get_all("include_remarks", ext.include);
     if(ini.item_prefix_exist("exclude_remarks"))
         ini.get_all("exclude_remarks", ext.exclude);
+    if(ini.item_prefix_exist("ruleprepend"))
+        ini.get_all("ruleprepend", ext.rule_prepend_sources);
+    if(ini.item_prefix_exist("ruleappend"))
+        ini.get_all("ruleappend", ext.rule_append_sources);
 
     if(ini.section_exist("template") && ext.tpl_args != nullptr)
     {

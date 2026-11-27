@@ -7,6 +7,7 @@
 
 #include "utils/base64/base64.h"
 #include "utils/logger.h"
+#include "utils/redact.h"
 #include "utils/string_hash.h"
 #include "utils/stl_extra.h"
 #include "utils/urlencode.h"
@@ -143,8 +144,8 @@ int WebServer::start_web_server_multi(listener_args *args)
     server.set_pre_routing_handler([&](const httplib::Request &req, httplib::Response &res)
     {
         writeLog(0, "Accept connection from client " + req.remote_addr + ":" + std::to_string(req.remote_port), LOG_LEVEL_DEBUG);
-        writeLog(0, "handle_cmd:    " + req.method + " handle_uri:    " + req.target, LOG_LEVEL_VERBOSE);
-        writeLog(0, "handle_header: " + dump(req.headers), LOG_LEVEL_VERBOSE);
+        writeLog(0, "handle_cmd:    " + req.method + " handle_uri:    " + sanitizeLogLine(req.target), LOG_LEVEL_VERBOSE);
+        writeLog(0, "handle_header: " + sanitizeLogLine(dump(req.headers)), LOG_LEVEL_VERBOSE);
 
         if (req.has_header("SubConverter-Request"))
         {

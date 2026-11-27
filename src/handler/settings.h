@@ -66,6 +66,10 @@ struct Settings
     size_t maxAllowedRulesets = 64, maxAllowedRules = 32768;
     bool scriptCleanContext = false;
 
+    //proxy provider defaults
+    int proxyProviderInterval = 3600;
+    bool proxyProviderDirect = true;
+
     //cron system
     bool enableCron = false;
     CronTaskConfigs cronTasks;
@@ -89,6 +93,8 @@ struct ExternalConfig
     RegexMatchConfigs emoji;
     string_array include;
     string_array exclude;
+    string_array rule_prepend_sources;
+    string_array rule_append_sources;
     template_args *tpl_args = nullptr;
     bool overwrite_original_rules = false;
     bool enable_rule_generator = true;

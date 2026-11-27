@@ -189,6 +189,11 @@ int main(int argc, char *argv[])
         return "subconverter " VERSION " backend\n";
     });
 
+    webServer.append_response("GET", "/healthz", "application/json;charset=utf-8", [](RESPONSE_CALLBACK_ARGS) -> std::string
+    {
+        return "{\"status\":\"ok\",\"version\":\"" VERSION "\"}\n";
+    });
+
     webServer.append_response("GET", "/refreshrules", "text/plain", [](RESPONSE_CALLBACK_ARGS) -> std::string
     {
         if(!global.accessToken.empty())
@@ -299,6 +304,7 @@ int main(int argc, char *argv[])
     //std::cout<<"Serving HTTP @ http://"<<listen_address<<":"<<listen_port<<std::endl;
     writeLog(0, "Startup completed. Serving HTTP @ http://" + global.listenAddress + ":" + std::to_string(global.listenPort), LOG_LEVEL_INFO);
     webServer.start_web_server_multi(&args);
+    shutdownWebGet();
 
 #ifdef _WIN32
     WSACleanup();

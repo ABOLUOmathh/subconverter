@@ -32,10 +32,12 @@ int main(){std::to_string(0);}
 IF(NOT BUILD_STATIC_LIBRARY)
 
 ADD_EXECUTABLE(${BUILD_TARGET_NAME} 
+    src/generator/config/external_rules.cpp
     src/generator/config/nodemanip.cpp
     src/generator/config/ruleconvert.cpp
     src/generator/config/subexport.cpp
     src/generator/template/templates.cpp
+    src/handler/curl_handle_pool.cpp
     src/handler/interfaces.cpp
     src/handler/multithread.cpp
     src/handler/upload.cpp
@@ -54,6 +56,7 @@ ADD_EXECUTABLE(${BUILD_TARGET_NAME}
     src/utils/logger.cpp
     src/utils/md5/md5.cpp
     src/utils/network.cpp
+    src/utils/redact.cpp
     src/utils/regexp.cpp
     src/utils/string.cpp
     src/utils/system.cpp
@@ -117,6 +120,7 @@ ENDIF()
 ELSE() #BUILD_STATIC_LIBRARY
 
 ADD_LIBRARY(${BUILD_TARGET_NAME} STATIC
+    src/generator/config/external_rules.cpp
     src/generator/config/ruleconvert.cpp
     src/generator/config/subexport.cpp
     src/generator/template/templates.cpp
@@ -127,6 +131,7 @@ ADD_LIBRARY(${BUILD_TARGET_NAME} STATIC
     src/utils/logger.cpp
     src/utils/md5/md5.cpp
     src/utils/network.cpp
+    src/utils/redact.cpp
     src/utils/regexp.cpp
     src/utils/string.cpp
     src/utils/urlencode.cpp)

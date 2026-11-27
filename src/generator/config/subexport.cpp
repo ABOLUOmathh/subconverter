@@ -4,6 +4,9 @@
 #include <cmath>
 #include <climits>
 #include <cctype>
+#include <cstdint>
+#include <sstream>
+#include <unordered_set>
 
 #include "config/regmatch.h"
 #include "generator/config/subexport.h"
@@ -11,6 +14,7 @@
 #include "handler/settings.h"
 #include "parser/config/proxy.h"
 #include "script/script_quickjs.h"
+#include "utils/base64/base64.h"
 #include "utils/bitwise.h"
 #include "utils/file_extra.h"
 #include "utils/ini_reader/ini_reader.h"
@@ -21,6 +25,7 @@
 #include "utils/stl_extra.h"
 #include "utils/urlencode.h"
 #include "utils/yamlcpp_extra.h"
+#include "external_rules.h"
 #include "nodemanip.h"
 #include "ruleconvert.h"
 
@@ -59,6 +64,375 @@ std::string vmessLinkConstruct(const std::string &remarks, const std::string &ad
     writer.String(tls.data());
     writer.EndObject();
     return sb.GetString();
+}
+
+namespace
+{
+std::string stripHostBrackets(const std::string &host)
+{
+    std::string trimmed = trim(host);
+    if (trimmed.size() >= 2 && trimmed.front() == '[' && trimmed.back() == ']')
+        return trimmed.substr(1, trimmed.size() - 2);
+    return trimmed;
+}
+
+std::string formatHostPort(const std::string &host, const std::string &port)
+{
+    std::string clean = stripHostBrackets(host);
+    if (clean.find(':') != std::string::npos)
+        return "[" + clean + "]:" + port;
+    return clean + ":" + port;
+}
+
+int parseBandwidthMbpsValue(const std::string &bw)
+{
+    std::string trimmed = trim(bw);
+    if (trimmed.empty())
+        return 0;
+    std::string lower = toLower(trimmed);
+    double multiplier = 1.0;
+    if (lower.find("gbps") != std::string::npos || (!lower.empty() && lower.back() == 'g'))
+        multiplier = 1000.0;
+    else if (lower.find("kbps") != std::string::npos || (!lower.empty() && lower.back() == 'k'))
+        multiplier = 0.001;
+
+    std::string num_str;
+    bool seen_dot = false;
+    for (unsigned char ch : trimmed)
+    {
+        if (std::isdigit(ch))
+            num_str.push_back(static_cast<char>(ch));
+        else if (ch == '.' && !seen_dot)
+        {
+            seen_dot = true;
+            num_str.push_back('.');
+        }
+        else if (!num_str.empty())
+            break;
+    }
+    if (num_str.empty())
+        return 0;
+    double value = std::strtod(num_str.c_str(), nullptr) * multiplier;
+    if (value <= 0.0)
+        return 0;
+    int rounded = static_cast<int>(std::lround(value));
+    return rounded > 0 ? rounded : 1;
+}
+
+std::vector<uint8_t> parseWireGuardReservedBytes(const std::string &raw)
+{
+    std::vector<uint8_t> bytes;
+    std::string trimmed = trim(raw);
+    if (trimmed.empty())
+        return bytes;
+
+    // Normalize comma/slash/whitespace delimiters into spaces for numeric list parsing.
+    std::string normalized;
+    normalized.reserve(trimmed.size());
+    for (char ch : trimmed)
+    {
+        if (ch == ',' || ch == '/' || ch == '\t' || ch == '\r' || ch == '\n')
+            normalized.push_back(' ');
+        else
+            normalized.push_back(ch);
+    }
+
+    string_array tokens = split(normalized, " ");
+    bool all_numeric = true;
+    for (const std::string &tok : tokens)
+    {
+        std::string item = trim(tok);
+        if (item.empty())
+            continue;
+        if (!std::all_of(item.begin(), item.end(), [](unsigned char ch) { return std::isdigit(ch); }))
+        {
+            all_numeric = false;
+            bytes.clear();
+            break;
+        }
+        int val = to_int(item, -1);
+        if (val < 0 || val > 255)
+        {
+            all_numeric = false;
+            bytes.clear();
+            break;
+        }
+        bytes.push_back(static_cast<uint8_t>(val));
+    }
+    if (all_numeric && !bytes.empty())
+        return bytes;
+
+    // Accept base64-encoded 3-byte client-id used by WARP configs.
+    std::string decoded = urlSafeBase64Decode(trimmed);
+    if (!decoded.empty() && decoded.size() <= 4)
+    {
+        for (unsigned char ch : decoded)
+            bytes.push_back(static_cast<uint8_t>(ch));
+    }
+    return bytes;
+}
+
+std::vector<std::pair<std::string, std::string>> parseFakeNetMap(const std::string &raw)
+{
+    std::vector<std::pair<std::string, std::string>> pairs;
+    std::string trimmed = trim(raw);
+    if (trimmed.empty())
+        return pairs;
+
+    if (trimmed.front() == '{')
+    {
+        rapidjson::Document doc;
+        doc.Parse(trimmed.c_str());
+        if (!doc.HasParseError() && doc.IsObject())
+        {
+            for (auto it = doc.MemberBegin(); it != doc.MemberEnd(); ++it)
+            {
+                if (it->value.IsString())
+                {
+                    std::string key = trim(it->name.GetString());
+                    std::string val = trim(it->value.GetString());
+                    if (!key.empty() && !val.empty())
+                        pairs.emplace_back(key, val);
+                }
+            }
+            return pairs;
+        }
+    }
+
+    std::string normalized = replaceAllDistinct(trimmed, ";", ",");
+    normalized = replaceAllDistinct(normalized, "&", ",");
+    for (const std::string &item : split(normalized, ","))
+    {
+        std::string entry = trim(item);
+        if (entry.empty())
+            continue;
+        string_size sep = entry.find('=');
+        if (sep == std::string::npos)
+            sep = entry.find(':');
+        if (sep == std::string::npos)
+            continue;
+        std::string key = trim(entry.substr(0, sep));
+        std::string val = trim(entry.substr(sep + 1));
+        if (!key.empty() && !val.empty())
+            pairs.emplace_back(key, val);
+    }
+    return pairs;
+}
+
+void appendYamlAlpn(YAML::Node &node, const string_array &alpn)
+{
+    if (alpn.empty())
+        return;
+    YAML::Node alpnNode;
+    for (const auto &a : alpn)
+        alpnNode.push_back(a);
+    node["alpn"] = alpnNode;
+}
+
+void recordGenerationOutcome(TargetGenerationStats &stats, ProxyType type, bool emitted)
+{
+    if (emitted)
+    {
+        ++stats.emitted_nodes;
+        return;
+    }
+    ++stats.skipped_nodes;
+    std::string proto = getProxyTypeName(type);
+    if (std::find(stats.skipped_protocols.begin(), stats.skipped_protocols.end(), proto) == stats.skipped_protocols.end())
+        stats.skipped_protocols.emplace_back(std::move(proto));
+}
+
+YAML::Node buildProviderYamlNode(const std::vector<ProxyProvider> &providers, const extra_settings &ext)
+{
+    YAML::Node provider_node;
+    for (const ProxyProvider &p : providers)
+    {
+        YAML::Node single;
+        single["type"] = "http";
+        single["url"] = p.url;
+        single["interval"] = static_cast<int>(p.interval);
+        if (p.proxy_direct)
+            single["proxy"] = "DIRECT";
+        if (!p.path.empty())
+            single["path"] = p.path;
+        if (!p.filter.empty())
+            single["filter"] = p.filter;
+        if (!p.exclude_filter.empty())
+            single["exclude-filter"] = p.exclude_filter;
+
+        YAML::Node health_check;
+        health_check["enable"] = true;
+        health_check["url"] = "https://www.gstatic.com/generate_204";
+        health_check["interval"] = 300;
+        single["health-check"] = health_check;
+
+        if (!ext.skip_cert_verify.is_undef() || !ext.udp.is_undef())
+        {
+            YAML::Node override_node;
+            if (!ext.skip_cert_verify.is_undef())
+                override_node["skip-cert-verify"] = ext.skip_cert_verify.get();
+            if (!ext.udp.is_undef())
+                override_node["udp"] = ext.udp.get();
+            single["override"] = override_node;
+        }
+        provider_node[p.name] = single;
+    }
+    return provider_node;
+}
+
+void populateGroupProviderUse(const ProxyGroupConfig &group_cfg,
+                              const std::vector<ProxyProvider> &providers,
+                              YAML::Node &singlegroup)
+{
+    if (providers.empty())
+        return;
+
+    string_array regex_patterns;
+    std::vector<std::string> matched_providers;
+    for (const std::string &rule : group_cfg.Proxies)
+    {
+        if (rule.empty() || startsWith(rule, "[]") || startsWith(rule, "script:"))
+            continue;
+        if (startsWith(rule, "!!GROUP="))
+        {
+            std::string target, pattern;
+            static const std::string group_regex = R"(^!!GROUP=(.+?)(?:!!(.*))?$)";
+            regGetMatch(rule, group_regex, 3, 0, &target, &pattern);
+            for (const ProxyProvider &p : providers)
+            {
+                if (!target.empty() && regFind(p.tag, target) &&
+                    std::find(matched_providers.begin(), matched_providers.end(), p.name) == matched_providers.end())
+                    matched_providers.push_back(p.name);
+            }
+            if (!pattern.empty())
+                regex_patterns.push_back(pattern);
+            continue;
+        }
+        if (startsWith(rule, "!!"))
+            continue;
+        regex_patterns.push_back(rule);
+    }
+
+    if (matched_providers.empty() && regex_patterns.empty())
+        return;
+
+    YAML::Node use_node;
+    if (!matched_providers.empty())
+    {
+        for (const std::string &name : matched_providers)
+            use_node.push_back(name);
+    }
+    else
+    {
+        for (const ProxyProvider &p : providers)
+        {
+            if (p.groupId >= 0)
+                use_node.push_back(p.name);
+        }
+    }
+    if (use_node.size() > 0)
+        singlegroup["use"] = use_node;
+    if (!regex_patterns.empty())
+        singlegroup["filter"] = join(regex_patterns, "`");
+}
+
+void emitClashYamlNode(YAML::Emitter &out, const YAML::Node &node)
+{
+    switch (node.Type())
+    {
+    case YAML::NodeType::Null:
+        out << YAML::Null;
+        break;
+    case YAML::NodeType::Scalar:
+    {
+        const std::string &scalar = node.Scalar();
+        if (node.Tag() == "tag:yaml.org,2002:str" || (!scalar.empty() && scalar.front() == ':'))
+            out << YAML::DoubleQuoted << scalar;
+        else if (!node.Tag().empty() && node.Tag() != "?" && node.Tag() != "!")
+            out << YAML::LocalTag(node.Tag()) << scalar;
+        else
+            out << scalar;
+        break;
+    }
+    case YAML::NodeType::Sequence:
+        if (node.Style() == YAML::EmitterStyle::Flow)
+            out << YAML::Flow;
+        else if (node.Style() == YAML::EmitterStyle::Block)
+            out << YAML::Block;
+        out << YAML::BeginSeq;
+        for (const auto &item : node)
+            emitClashYamlNode(out, item);
+        out << YAML::EndSeq;
+        break;
+    case YAML::NodeType::Map:
+        if (node.Style() == YAML::EmitterStyle::Flow)
+            out << YAML::Flow;
+        else if (node.Style() == YAML::EmitterStyle::Block)
+            out << YAML::Block;
+        out << YAML::BeginMap;
+        for (const auto &kv : node)
+        {
+            out << YAML::Key;
+            emitClashYamlNode(out, kv.first);
+            out << YAML::Value;
+            emitClashYamlNode(out, kv.second);
+        }
+        out << YAML::EndMap;
+        break;
+    default:
+        break;
+    }
+}
+
+void insertSectionBeforeKey(std::string &yaml_str,
+                            const std::string &section_key,
+                            const std::string &section_yaml,
+                            const std::string &anchor_key)
+{
+    std::string content = section_yaml;
+    if (startsWith(content, "---"))
+    {
+        size_t newline_pos = content.find('\n');
+        content = (newline_pos != std::string::npos) ? content.substr(newline_pos + 1) : std::string();
+    }
+    if (content.empty())
+        return;
+
+    std::string block = section_key + ":\n";
+    std::istringstream stream(content);
+    std::string line;
+    while (std::getline(stream, line))
+    {
+        if (!line.empty())
+            block += "  " + line + "\n";
+        else
+            block += "\n";
+    }
+    if (block.back() != '\n')
+        block += "\n";
+
+    size_t pos = yaml_str.find("\n" + anchor_key);
+    if (pos != std::string::npos)
+        pos += 1;
+    else if (startsWith(yaml_str, anchor_key))
+        pos = 0;
+
+    if (pos != std::string::npos)
+        yaml_str.insert(pos, block);
+    else
+    {
+        if (!yaml_str.empty() && yaml_str.back() != '\n')
+            yaml_str.push_back('\n');
+        yaml_str += block;
+    }
+}
+} // namespace
+
+std::string dumpClashYaml(const YAML::Node &node)
+{
+    YAML::Emitter out;
+    emitClashYamlNode(out, node);
+    return out.good() ? std::string(out.c_str()) + "\n" : YAML::Dump(node);
 }
 
 bool matchRange(const std::string &range, int target)
@@ -296,7 +670,7 @@ void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGr
             singleproxy["cipher"] = x.EncryptMethod;
             singleproxy["password"] = x.Password;
             if(std::all_of(x.Password.begin(), x.Password.end(), ::isdigit) && !x.Password.empty())
-                singleproxy["password"].SetTag("str");
+                singleproxy["password"].SetTag("tag:yaml.org,2002:str");
             if(!x.UDPOverTCP.is_undef() && x.UDPOverTCP.get())
             {
                 singleproxy["udp-over-tcp"] = true;
@@ -306,20 +680,29 @@ void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGr
             {
             case "simple-obfs"_hash:
             case "obfs-local"_hash:
+            case "obfs"_hash:
                 singleproxy["plugin"] = "obfs";
                 singleproxy["plugin-opts"]["mode"] = urlDecode(getUrlArg(pluginopts, "obfs"));
                 singleproxy["plugin-opts"]["host"] = urlDecode(getUrlArg(pluginopts, "obfs-host"));
                 break;
             case "v2ray-plugin"_hash:
+            {
                 singleproxy["plugin"] = "v2ray-plugin";
-                singleproxy["plugin-opts"]["mode"] = getUrlArg(pluginopts, "mode");
-                singleproxy["plugin-opts"]["host"] = getUrlArg(pluginopts, "host");
-                singleproxy["plugin-opts"]["path"] = getUrlArg(pluginopts, "path");
+                std::string p_mode = urlDecode(getUrlArg(pluginopts, "mode"));
+                std::string p_host = urlDecode(getUrlArg(pluginopts, "host"));
+                std::string p_path = urlDecode(getUrlArg(pluginopts, "path"));
+                if(!p_mode.empty())
+                    singleproxy["plugin-opts"]["mode"] = p_mode;
+                if(!p_host.empty())
+                    singleproxy["plugin-opts"]["host"] = p_host;
+                if(!p_path.empty())
+                    singleproxy["plugin-opts"]["path"] = p_path;
                 singleproxy["plugin-opts"]["tls"] = pluginopts.find("tls") != std::string::npos;
                 singleproxy["plugin-opts"]["mux"] = pluginopts.find("mux") != std::string::npos;
                 if(!scv.is_undef())
                     singleproxy["plugin-opts"]["skip-cert-verify"] = scv.get();
                 break;
+            }
             }
             break;
         case ProxyType::VMess:
@@ -404,7 +787,7 @@ void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGr
             singleproxy["cipher"] = x.EncryptMethod == "none" ? "dummy" : x.EncryptMethod;
             singleproxy["password"] = x.Password;
             if(std::all_of(x.Password.begin(), x.Password.end(), ::isdigit) && !x.Password.empty())
-                singleproxy["password"].SetTag("str");
+                singleproxy["password"].SetTag("tag:yaml.org,2002:str");
             singleproxy["protocol"] = x.Protocol;
             singleproxy["obfs"] = x.OBFS;
             if(clashR)
@@ -426,7 +809,7 @@ void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGr
             {
                 singleproxy["password"] = x.Password;
                 if(std::all_of(x.Password.begin(), x.Password.end(), ::isdigit))
-                    singleproxy["password"].SetTag("str");
+                    singleproxy["password"].SetTag("tag:yaml.org,2002:str");
             }
             if(!scv.is_undef())
                 singleproxy["skip-cert-verify"] = scv.get();
@@ -440,7 +823,7 @@ void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGr
             {
                 singleproxy["password"] = x.Password;
                 if(std::all_of(x.Password.begin(), x.Password.end(), ::isdigit))
-                    singleproxy["password"].SetTag("str");
+                    singleproxy["password"].SetTag("tag:yaml.org,2002:str");
             }
             singleproxy["tls"] = x.TLSSecure;
             if(!scv.is_undef())
@@ -456,7 +839,7 @@ void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGr
             else if(!x.Host.empty())
                 singleproxy["sni"] = x.Host;
             if(std::all_of(x.Password.begin(), x.Password.end(), ::isdigit) && !x.Password.empty())
-                singleproxy["password"].SetTag("str");
+                singleproxy["password"].SetTag("tag:yaml.org,2002:str");
             if(!x.Alpn.empty())
             {
                 YAML::Node alpnNode;
@@ -516,7 +899,7 @@ void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGr
                     singleproxy["obfs-opts"]["host"] = x.Host;
             }
             if(std::all_of(x.Password.begin(), x.Password.end(), ::isdigit) && !x.Password.empty())
-                singleproxy["password"].SetTag("str");
+                singleproxy["psk"].SetTag("tag:yaml.org,2002:str");
             break;
         case ProxyType::WireGuard:
             singleproxy["type"] = "wireguard";
@@ -529,6 +912,29 @@ void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGr
                 singleproxy["preshared-key"] = x.PreSharedKey;
             if(!x.DnsServers.empty())
                 singleproxy["dns"] = x.DnsServers;
+            if(!x.AllowedIPs.empty())
+            {
+                YAML::Node allowed;
+                for (const std::string &cidr : split(x.AllowedIPs, ","))
+                {
+                    std::string trimmed = trim(cidr);
+                    if (!trimmed.empty())
+                        allowed.push_back(trimmed);
+                }
+                if (allowed.size() > 0)
+                    singleproxy["allowed-ips"] = allowed;
+            }
+            if(!x.ClientId.empty())
+            {
+                std::vector<uint8_t> reserved = parseWireGuardReservedBytes(x.ClientId);
+                if (!reserved.empty())
+                {
+                    YAML::Node resNode;
+                    for (uint8_t byte_val : reserved)
+                        resNode.push_back(static_cast<int>(byte_val));
+                    singleproxy["reserved"] = resNode;
+                }
+            }
             if(x.Mtu > 0)
                 singleproxy["mtu"] = x.Mtu;
             break;
@@ -579,13 +985,20 @@ void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGr
                 singleproxy["hop-interval"] = x.HopInterval;
             break;
         case ProxyType::Hysteria2:
+        {
             singleproxy["type"] = "hysteria2";
             if (!x.Ports.empty())
                 singleproxy["ports"] = x.Ports;
-            if (!x.Up.empty())
-                singleproxy["up"] = x.UpSpeed;
-            if (!x.Down.empty())
-                singleproxy["down"] = x.DownSpeed;
+            int up_mbps = x.UpSpeed > 0 ? x.UpSpeed : parseBandwidthMbpsValue(x.Up);
+            int down_mbps = x.DownSpeed > 0 ? x.DownSpeed : parseBandwidthMbpsValue(x.Down);
+            if (up_mbps > 0)
+                singleproxy["up"] = up_mbps;
+            else if (!x.Up.empty())
+                singleproxy["up"] = x.Up;
+            if (down_mbps > 0)
+                singleproxy["down"] = down_mbps;
+            else if (!x.Down.empty())
+                singleproxy["down"] = x.Down;
             if (!x.Password.empty())
                 singleproxy["password"] = x.Password;
             if (!x.OBFS.empty())
@@ -594,10 +1007,13 @@ void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGr
                 singleproxy["obfs-password"] = x.OBFSParam;
             if (!x.SNI.empty())
                 singleproxy["sni"] = x.SNI;
+            else if (!x.ServerName.empty())
+                singleproxy["sni"] = x.ServerName;
             if (!scv.is_undef())
                 singleproxy["skip-cert-verify"] = scv.get();
-            if (!x.Alpn.empty())
-                singleproxy["alpn"] = x.Alpn;
+            if (!x.Fingerprint.empty())
+                singleproxy["fingerprint"] = x.Fingerprint;
+            appendYamlAlpn(singleproxy, x.Alpn);
             if (!x.Ca.empty())
                 singleproxy["ca"] = x.Ca;
             if (!x.CaStr.empty())
@@ -607,18 +1023,30 @@ void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGr
             if (x.HopInterval)
                 singleproxy["hop-interval"] = x.HopInterval;
             break;
+        }
         case ProxyType::AnyTLS:
             singleproxy["type"] = "anytls";
             singleproxy["password"] = x.Password;
             if (!x.SNI.empty())
                 singleproxy["sni"] = x.SNI;
+            else if (!x.ServerName.empty())
+                singleproxy["sni"] = x.ServerName;
             if (!scv.is_undef())
                 singleproxy["skip-cert-verify"] = scv.get();
+            if (!x.Fingerprint.empty())
+                singleproxy["client-fingerprint"] = x.Fingerprint;
+            appendYamlAlpn(singleproxy, x.Alpn);
+            if (!udp.is_undef())
+                singleproxy["udp"] = udp.get();
+            else
+                singleproxy["udp"] = true;
             break;
         case ProxyType::VLESS:
             singleproxy["type"] = "vless";
             singleproxy["uuid"] = x.UserId;
             singleproxy["tls"] = x.TLSSecure;
+            if(!x.EncryptMethod.empty() && x.EncryptMethod != "none")
+                singleproxy["encryption"] = x.EncryptMethod;
             if(!x.Flow.empty())
                 singleproxy["flow"] = x.Flow;
             if(!scv.is_undef())
@@ -633,13 +1061,9 @@ void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGr
                 singleproxy["udp"] = true;
             if(!x.ServerName.empty())
                 singleproxy["servername"] = x.ServerName;
-            if(!x.Alpn.empty())
-            {
-                YAML::Node alpnNode;
-                for(const auto &a : x.Alpn)
-                    alpnNode.push_back(a);
-                singleproxy["alpn"] = alpnNode;
-            }
+            else if(!x.SNI.empty())
+                singleproxy["servername"] = x.SNI;
+            appendYamlAlpn(singleproxy, x.Alpn);
             if(!x.Fingerprint.empty())
                 singleproxy["client-fingerprint"] = x.Fingerprint;
             else if(!x.RealityPublicKey.empty() || x.Flow == "xtls-rprx-vision")
@@ -666,6 +1090,18 @@ void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGr
                 singleproxy["ws-opts"]["path"] = x.Path.empty() ? "/" : x.Path;
                 if(!x.Host.empty())
                     singleproxy["ws-opts"]["headers"]["Host"] = x.Host;
+                break;
+            case "h2"_hash:
+                singleproxy["network"] = "h2";
+                singleproxy["h2-opts"]["path"] = x.Path.empty() ? "/" : x.Path;
+                if(!x.Host.empty())
+                    singleproxy["h2-opts"]["host"].push_back(x.Host);
+                break;
+            case "http"_hash:
+                singleproxy["network"] = "http";
+                singleproxy["http-opts"]["path"].push_back(x.Path.empty() ? "/" : x.Path);
+                if(!x.Host.empty())
+                    singleproxy["http-opts"]["headers"]["Host"].push_back(x.Host);
                 break;
             case "grpc"_hash:
                 singleproxy["network"] = x.TransferProtocol;
@@ -720,18 +1156,32 @@ void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGr
                 singleproxy["udp"] = true;
             if(!x.UDPOverTCP.is_undef())
                 singleproxy["udp-over-tcp"] = x.UDPOverTCP.get();
-            singleproxy["udp-over-tcp-version"] = x.UDPOverTCPVersion;
+            if(x.UDPOverTCPVersion > 0)
+                singleproxy["udp-over-tcp-version"] = x.UDPOverTCPVersion;
             if(!x.PaddingLen.empty())
                 singleproxy["padding-len"] = x.PaddingLen;
             if(!x.FakeNetTCP.empty() || !x.FakeNetUDP.empty())
             {
                 YAML::Node fn;
-                fn["tcp"] = x.FakeNetTCP;
-                fn["udp"] = x.FakeNetUDP;
+                if(!x.FakeNetTCP.empty())
+                    fn["tcp"] = x.FakeNetTCP;
+                if(!x.FakeNetUDP.empty())
+                    fn["udp"] = x.FakeNetUDP;
                 singleproxy["fake-net"] = fn;
             }
             else if(!x.FakeNet.empty())
-                singleproxy["fake-net"] = x.FakeNet;
+            {
+                auto fn_pairs = parseFakeNetMap(x.FakeNet);
+                if (!fn_pairs.empty())
+                {
+                    YAML::Node fn;
+                    for (const auto &kv : fn_pairs)
+                        fn[kv.first] = kv.second;
+                    singleproxy["fake-net"] = fn;
+                }
+                else
+                    singleproxy["fake-net"] = x.FakeNet;
+            }
             if(!x.Path.empty())
                 singleproxy["path"] = x.Path;
             if(!x.E.is_undef())
@@ -774,6 +1224,7 @@ void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGr
                 singleproxy["udp"] = true;
             break;
         default:
+            recordGenerationOutcome(ext.generation_stats, x.Type, false);
             continue;
         }
 
@@ -790,6 +1241,7 @@ void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGr
         proxies.push_back(singleproxy);
         remarks_list.emplace_back(x.Remark);
         nodelist.emplace_back(x);
+        recordGenerationOutcome(ext.generation_stats, x.Type, true);
     }
 
     if(proxy_compact)
@@ -803,10 +1255,14 @@ void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGr
         return;
     }
 
-    if(ext.clash_new_field_name)
-        yamlnode["proxies"] = proxies;
+    const std::string proxies_key = ext.clash_new_field_name ? "proxies" : "Proxy";
+    if (!proxies.size() && ext.use_proxy_provider && !ext.providers.empty())
+        yamlnode.remove(proxies_key);
     else
-        yamlnode["Proxy"] = proxies;
+        yamlnode[proxies_key] = proxies;
+
+    if (ext.use_proxy_provider && !ext.providers.empty())
+        yamlnode["proxy-providers"] = buildProviderYamlNode(ext.providers, ext);
 
 
     for(const ProxyGroupConfig &x : extra_proxy_group)
@@ -854,7 +1310,9 @@ void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGr
             singlegroup["use"] = x.UsingProvider;
         else
         {
-            if(filtered_nodelist.empty())
+            if (ext.use_proxy_provider && !ext.providers.empty())
+                populateGroupProviderUse(x, ext.providers, singlegroup);
+            if(filtered_nodelist.empty() && !singlegroup["use"].IsDefined())
                 filtered_nodelist.emplace_back("DIRECT");
         }
         if(!filtered_nodelist.empty())
@@ -914,16 +1372,49 @@ std::string proxyToClash(std::vector<Proxy> &nodes, const std::string &base_conf
     proxyToClash(nodes, yamlnode, extra_proxy_group, clashR, ext);
 
     if(ext.nodelist)
-        return YAML::Dump(yamlnode);
+        return dumpClashYaml(yamlnode);
 
-    /*
-    if(ext.enable_rule_generator)
-        rulesetToClash(yamlnode, ruleset_content_array, ext.overwrite_original_rules, ext.clash_new_field_name);
+    std::string proxy_providers_yaml;
+    if (yamlnode["proxy-providers"].IsDefined())
+    {
+        proxy_providers_yaml = dumpClashYaml(yamlnode["proxy-providers"]);
+        yamlnode.remove("proxy-providers");
+    }
 
-    return YAML::Dump(yamlnode);
-    */
+    const std::string groups_anchor = ext.clash_new_field_name ? "proxy-groups:" : "Proxy Group:";
+    const std::string rules_key = ext.clash_new_field_name ? "rules" : "Rule";
+
+    auto finalize_header_yaml = [&]() {
+        std::string dumped = dumpClashYaml(yamlnode);
+        if (!proxy_providers_yaml.empty())
+            insertSectionBeforeKey(dumped, "proxy-providers", proxy_providers_yaml, groups_anchor);
+        return dumped;
+    };
+
+    const bool has_external_rules = !ext.rule_prepend.empty() || !ext.rule_append.empty();
+    string_array original_rules;
+    if (has_external_rules && yamlnode[rules_key].IsDefined() && yamlnode[rules_key].IsSequence())
+        original_rules = safe_as<string_array>(yamlnode[rules_key]);
+
     if(!ext.enable_rule_generator)
-        return YAML::Dump(yamlnode);
+    {
+        if (has_external_rules)
+        {
+            const string_array kept_original = ext.overwrite_original_rules ? string_array{} : original_rules;
+            string_array merged;
+            if (!mergeClashRulesWithinLimit(ext.rule_prepend, kept_original, {}, ext.rule_append, global.maxAllowedRules, merged))
+            {
+                ext.external_rule_error = "Invalid request: final Clash rule count exceeds max_allowed_rules (" + std::to_string(global.maxAllowedRules) + ").";
+                return "";
+            }
+            yamlnode.remove(rules_key);
+            std::string rules_str = "\n" + rules_key + ":\n";
+            for (const std::string &r : merged)
+                rules_str += "  - " + r + "\n";
+            return finalize_header_yaml() + rules_str;
+        }
+        return finalize_header_yaml();
+    }
 
     if(!ext.managed_config_prefix.empty() || ext.clash_script)
     {
@@ -935,15 +1426,53 @@ std::string proxyToClash(std::vector<Proxy> &nodes, const std::string &base_conf
                 yamlnode["mode"] = ext.clash_script ? "Script" : "Rule";
         }
 
-        renderClashScript(yamlnode, ruleset_content_array, ext.managed_config_prefix, ext.clash_script, ext.overwrite_original_rules, ext.clash_classical_ruleset);
-        return YAML::Dump(yamlnode);
+        renderClashScript(yamlnode, ruleset_content_array, ext.managed_config_prefix, ext.clash_script, has_external_rules ? true : ext.overwrite_original_rules, ext.clash_classical_ruleset);
+        if (has_external_rules)
+        {
+            string_array generated_rules;
+            if (yamlnode[rules_key].IsDefined() && yamlnode[rules_key].IsSequence())
+                generated_rules = safe_as<string_array>(yamlnode[rules_key]);
+            const string_array kept_original = ext.overwrite_original_rules ? string_array{} : original_rules;
+            string_array merged;
+            if (!mergeClashRulesWithinLimit(ext.rule_prepend, kept_original, generated_rules, ext.rule_append, global.maxAllowedRules, merged))
+            {
+                ext.external_rule_error = "Invalid request: final Clash rule count exceeds max_allowed_rules (" + std::to_string(global.maxAllowedRules) + ").";
+                return "";
+            }
+            yamlnode.remove(rules_key);
+            std::string rules_str = "\n" + rules_key + ":\n";
+            for (const std::string &r : merged)
+                rules_str += "  - " + r + "\n";
+            return finalize_header_yaml() + rules_str;
+        }
+        return finalize_header_yaml();
+    }
+
+    if (has_external_rules)
+    {
+        yamlnode.remove(rules_key);
+        rulesetToClash(yamlnode, ruleset_content_array, true, ext.clash_new_field_name);
+        string_array generated_rules;
+        if (yamlnode[rules_key].IsDefined() && yamlnode[rules_key].IsSequence())
+            generated_rules = safe_as<string_array>(yamlnode[rules_key]);
+        yamlnode.remove(rules_key);
+
+        const string_array kept_original = ext.overwrite_original_rules ? string_array{} : original_rules;
+        string_array merged;
+        if (!mergeClashRulesWithinLimit(ext.rule_prepend, kept_original, generated_rules, ext.rule_append, global.maxAllowedRules, merged))
+        {
+            ext.external_rule_error = "Invalid request: final Clash rule count exceeds max_allowed_rules (" + std::to_string(global.maxAllowedRules) + ").";
+            return "";
+        }
+        std::string output_content = "\n" + rules_key + ":\n";
+        for (const std::string &r : merged)
+            output_content += "  - " + r + "\n";
+        output_content.insert(0, finalize_header_yaml());
+        return output_content;
     }
 
     std::string output_content = rulesetToClashStr(yamlnode, ruleset_content_array, ext.overwrite_original_rules, ext.clash_new_field_name);
-    output_content.insert(0, YAML::Dump(yamlnode));
-    //rulesetToClash(yamlnode, ruleset_content_array, ext.overwrite_original_rules, ext.clash_new_field_name);
-    //std::string output_content = YAML::Dump(yamlnode);
-
+    output_content.insert(0, finalize_header_yaml());
     return output_content;
 }
 
@@ -1299,10 +1828,11 @@ std::string proxyToSurge(std::vector<Proxy> &nodes, const std::string &base_conf
 
 std::string proxyToSingle(std::vector<Proxy> &nodes, int types, extra_settings &ext)
 {
-    /// types: SS=1 SSR=2 VMess=4 Trojan=8 VLESS=16 Hysteria/Hy2=32 TUIC=64 WireGuard=128 AnyTLS=256
+    /// types: SS=1 SSR=2 VMess=4 Trojan=8 VLESS=16 Hysteria/Hy2=32 TUIC=64 WireGuard=128 AnyTLS=256 OneSocks=512 HeySocks=1024
     std::string proxyStr, allLinks;
     bool ss = GETBIT(types, 1), ssr = GETBIT(types, 2), vmess = GETBIT(types, 3), trojan = GETBIT(types, 4);
     bool vless = GETBIT(types, 5), hy = GETBIT(types, 6), tuic = GETBIT(types, 7), wg = GETBIT(types, 8), anytls = GETBIT(types, 9);
+    bool os = GETBIT(types, 10), hs = GETBIT(types, 11);
     if ((types & 15) == 15 || types >= 0xFF)
     {
         ss = true;
@@ -1314,6 +1844,8 @@ std::string proxyToSingle(std::vector<Proxy> &nodes, int types, extra_settings &
         tuic = true;
         wg = true;
         anytls = true;
+        os = true;
+        hs = true;
     }
 
     for(Proxy &x : nodes)
@@ -1323,13 +1855,15 @@ std::string proxyToSingle(std::vector<Proxy> &nodes, int types, extra_settings &
         bool &tlssecure = x.TLSSecure;
         std::string port = std::to_string(x.Port);
         std::string aid = std::to_string(x.AlterId);
+        std::string clean_host = stripHostBrackets(hostname);
+        std::string hostport = formatHostPort(hostname, port);
 
         switch(x.Type)
         {
         case ProxyType::Shadowsocks:
             if(ss)
             {
-                proxyStr = "ss://" + urlSafeBase64Encode(method + ":" + password) + "@" + hostname + ":" + port;
+                proxyStr = "ss://" + urlSafeBase64Encode(method + ":" + password) + "@" + hostport;
                 if(!plugin.empty() && !pluginopts.empty())
                 {
                     proxyStr += "/?plugin=" + urlEncode(plugin + ";" + pluginopts);
@@ -1339,7 +1873,7 @@ std::string proxyToSingle(std::vector<Proxy> &nodes, int types, extra_settings &
             else if(ssr)
             {
                 if(std::find(ssr_ciphers.begin(), ssr_ciphers.end(), method) != ssr_ciphers.end() && plugin.empty())
-                    proxyStr = "ssr://" + urlSafeBase64Encode(hostname + ":" + port + ":origin:" + method + ":plain:" + urlSafeBase64Encode(password) \
+                    proxyStr = "ssr://" + urlSafeBase64Encode(clean_host + ":" + port + ":origin:" + method + ":plain:" + urlSafeBase64Encode(password) \
                                + "/?group=" + urlSafeBase64Encode(x.Group) + "&remarks=" + urlSafeBase64Encode(remark));
             }
             else
@@ -1348,14 +1882,14 @@ std::string proxyToSingle(std::vector<Proxy> &nodes, int types, extra_settings &
         case ProxyType::ShadowsocksR:
             if(ssr)
             {
-                proxyStr = "ssr://" + urlSafeBase64Encode(hostname + ":" + port + ":" + protocol + ":" + method + ":" + obfs + ":" + urlSafeBase64Encode(password) \
+                proxyStr = "ssr://" + urlSafeBase64Encode(clean_host + ":" + port + ":" + protocol + ":" + method + ":" + obfs + ":" + urlSafeBase64Encode(password) \
                            + "/?group=" + urlSafeBase64Encode(x.Group) + "&remarks=" + urlSafeBase64Encode(remark) \
                            + "&obfsparam=" + urlSafeBase64Encode(obfsparam) + "&protoparam=" + urlSafeBase64Encode(protoparam));
             }
             else if(ss)
             {
                 if(std::find(ss_ciphers.begin(), ss_ciphers.end(), method) != ss_ciphers.end() && protocol == "origin" && obfs == "plain")
-                    proxyStr = "ss://" + urlSafeBase64Encode(method + ":" + password) + "@" + hostname + ":" + port + "#" + urlEncode(remark);
+                    proxyStr = "ss://" + urlSafeBase64Encode(method + ":" + password) + "@" + hostport + "#" + urlEncode(remark);
             }
             else
                 continue;
@@ -1363,30 +1897,32 @@ std::string proxyToSingle(std::vector<Proxy> &nodes, int types, extra_settings &
         case ProxyType::VMess:
             if(!vmess)
                 continue;
-            proxyStr = "vmess://" + base64Encode(vmessLinkConstruct(remark, hostname, port, faketype, id, aid, transproto, path, host, tlssecure ? "tls" : ""));
+            proxyStr = "vmess://" + base64Encode(vmessLinkConstruct(remark, clean_host, port, faketype, id, aid, transproto, path, host, tlssecure ? "tls" : ""));
             break;
         case ProxyType::Trojan:
             if(!trojan)
                 continue;
-            proxyStr = "trojan://" + password + "@" + hostname + ":" + port + "?allowInsecure=" + (x.AllowInsecure.get() ? "1" : "0");
+            proxyStr = "trojan://" + urlEncode(password) + "@" + hostport + "?allowInsecure=" + ((!x.AllowInsecure.is_undef() && x.AllowInsecure.get()) ? "1" : "0");
             if(!x.SNI.empty())
-                proxyStr += "&sni=" + x.SNI;
+                proxyStr += "&sni=" + urlEncode(x.SNI);
+            else if(!x.ServerName.empty())
+                proxyStr += "&sni=" + urlEncode(x.ServerName);
             else if(!host.empty())
-                proxyStr += "&sni=" + host;
+                proxyStr += "&sni=" + urlEncode(host);
             if(!x.Alpn.empty())
-                proxyStr += "&alpn=" + join(x.Alpn, ",");
+                proxyStr += "&alpn=" + urlEncode(join(x.Alpn, ","));
             if(!x.Fingerprint.empty())
-                proxyStr += "&fp=" + x.Fingerprint;
+                proxyStr += "&fp=" + urlEncode(x.Fingerprint);
             if(!x.RealityPublicKey.empty())
             {
-                proxyStr += "&security=reality&pbk=" + x.RealityPublicKey;
+                proxyStr += "&security=reality&pbk=" + urlEncode(x.RealityPublicKey);
                 if(!x.RealityShortId.empty())
-                    proxyStr += "&sid=" + x.RealityShortId;
+                    proxyStr += "&sid=" + urlEncode(x.RealityShortId);
                 if(!x.RealitySpiderX.empty())
                     proxyStr += "&spx=" + urlEncode(x.RealitySpiderX);
             }
             if(!x.Flow.empty())
-                proxyStr += "&flow=" + x.Flow;
+                proxyStr += "&flow=" + urlEncode(x.Flow);
             if(transproto == "ws")
             {
                 proxyStr += "&ws=1";
@@ -1394,9 +1930,11 @@ std::string proxyToSingle(std::vector<Proxy> &nodes, int types, extra_settings &
                     proxyStr += "&wspath=" + urlEncode(path) + "&path=" + urlEncode(path);
                 if(!host.empty())
                     proxyStr += "&host=" + urlEncode(host);
-                proxyStr += "&plugin=websocket;path=" + urlEncode(path.empty() ? "/" : path);
-                if(!host.empty())
-                    proxyStr += ";host=" + urlEncode(host);
+                proxyStr += "&plugin=" + urlEncode("websocket;path=" + (path.empty() ? "/" : path) + (!host.empty() ? ";host=" + host : ""));
+            }
+            else if(transproto == "grpc" && !path.empty())
+            {
+                proxyStr += "&type=grpc&serviceName=" + urlEncode(path);
             }
             proxyStr += "#" + urlEncode(remark);
             break;
@@ -1417,52 +1955,60 @@ std::string proxyToSingle(std::vector<Proxy> &nodes, int types, extra_settings &
                     q += "security=none&";
                 }
                 if(!x.EncryptMethod.empty())
-                    q += "encryption=" + x.EncryptMethod + "&";
+                    q += "encryption=" + urlEncode(x.EncryptMethod) + "&";
                 else
                     q += "encryption=none&";
                 if(!x.Flow.empty())
-                    q += "flow=" + x.Flow + "&";
+                    q += "flow=" + urlEncode(x.Flow) + "&";
                 if(!x.TransferProtocol.empty())
-                    q += "type=" + x.TransferProtocol + "&";
+                    q += "type=" + urlEncode(x.TransferProtocol) + "&";
                 else
                     q += "type=tcp&";
-                if(!x.Path.empty())
+                if(x.TransferProtocol == "grpc" && !x.Path.empty())
+                    q += "serviceName=" + urlEncode(x.Path) + "&path=" + urlEncode(x.Path) + "&";
+                else if(!x.Path.empty())
                     q += "path=" + urlEncode(x.Path) + "&";
                 if(!host.empty())
                     q += "host=" + urlEncode(host) + "&";
                 if(!x.SNI.empty())
                     q += "sni=" + urlEncode(x.SNI) + "&";
+                else if(!x.ServerName.empty())
+                    q += "sni=" + urlEncode(x.ServerName) + "&";
                 else if(!host.empty())
                     q += "sni=" + urlEncode(host) + "&";
                 if(!x.Fingerprint.empty())
-                    q += "fp=" + x.Fingerprint + "&";
+                    q += "fp=" + urlEncode(x.Fingerprint) + "&";
                 if(!x.RealityPublicKey.empty())
-                    q += "pbk=" + x.RealityPublicKey + "&";
+                    q += "pbk=" + urlEncode(x.RealityPublicKey) + "&";
                 if(!x.RealityShortId.empty())
-                    q += "sid=" + x.RealityShortId + "&";
+                    q += "sid=" + urlEncode(x.RealityShortId) + "&";
                 if(!x.RealitySpiderX.empty())
                     q += "spx=" + urlEncode(x.RealitySpiderX) + "&";
                 if(!x.Alpn.empty())
-                    q += "alpn=" + join(x.Alpn, ",") + "&";
+                    q += "alpn=" + urlEncode(join(x.Alpn, ",")) + "&";
                 if(!x.PacketEncoding.empty())
-                    q += "packetEncoding=" + x.PacketEncoding + "&";
+                    q += "packetEncoding=" + urlEncode(x.PacketEncoding) + "&";
+                if(!x.AllowInsecure.is_undef() && x.AllowInsecure.get())
+                    q += "allowInsecure=1&";
                 if(!q.empty() && q.back() == '&')
                     q.pop_back();
-                proxyStr = "vless://" + x.UserId + "@" + hostname + ":" + port + "?" + q + "#" + urlEncode(remark);
+                proxyStr = "vless://" + urlEncode(x.UserId) + "@" + hostport + "?" + q + "#" + urlEncode(remark);
             }
             break;
         case ProxyType::TUIC:
             if(!tuic || x.UserId.empty())
                 continue;
             {
-                proxyStr = "tuic://" + x.UserId + ":" + password + "@" + hostname + ":" + port + "?";
+                proxyStr = "tuic://" + urlEncode(x.UserId) + ":" + urlEncode(password) + "@" + hostport + "?";
                 std::string q;
-                if(!x.CongestionControl.empty()) q += "congestion_control=" + x.CongestionControl + "&";
-                if(!x.Alpn.empty()) q += "alpn=" + join(x.Alpn, ",") + "&";
-                if(!x.SNI.empty()) q += "sni=" + x.SNI + "&";
-                else if(!host.empty()) q += "sni=" + host + "&";
-                if(!x.UdpRelayMode.empty()) q += "udp_relay_mode=" + x.UdpRelayMode + "&";
+                if(!x.CongestionControl.empty()) q += "congestion_control=" + urlEncode(x.CongestionControl) + "&";
+                if(!x.Alpn.empty()) q += "alpn=" + urlEncode(join(x.Alpn, ",")) + "&";
+                if(!x.SNI.empty()) q += "sni=" + urlEncode(x.SNI) + "&";
+                else if(!x.ServerName.empty()) q += "sni=" + urlEncode(x.ServerName) + "&";
+                else if(!host.empty()) q += "sni=" + urlEncode(host) + "&";
+                if(!x.UdpRelayMode.empty()) q += "udp_relay_mode=" + urlEncode(x.UdpRelayMode) + "&";
                 if(!x.AllowInsecure.is_undef() && x.AllowInsecure.get()) q += "allow_insecure=1&";
+                if(!x.DisableSni.is_undef() && x.DisableSni.get()) q += "disable_sni=1&";
                 if(!x.ReduceRtt.is_undef() && x.ReduceRtt.get()) q += "zero_rtt_handshake=1&";
                 if(!q.empty() && q.back() == '&') q.pop_back();
                 proxyStr += q + "#" + urlEncode(remark);
@@ -1473,33 +2019,39 @@ std::string proxyToSingle(std::vector<Proxy> &nodes, int types, extra_settings &
                 continue;
             {
                 std::string q;
-                if(!protocol.empty()) q += "protocol=" + protocol + "&";
+                if(!protocol.empty()) q += "protocol=" + urlEncode(protocol) + "&";
                 if(!x.AuthStr.empty()) q += "auth=" + urlEncode(x.AuthStr) + "&";
                 if(!x.SNI.empty()) q += "peer=" + urlEncode(x.SNI) + "&";
                 else if(!host.empty()) q += "peer=" + urlEncode(host) + "&";
                 if(!x.AllowInsecure.is_undef() && x.AllowInsecure.get()) q += "insecure=1&";
-                if(!x.Up.empty()) q += "upmbps=" + std::to_string(x.UpSpeed) + "&";
-                if(!x.Down.empty()) q += "downmbps=" + std::to_string(x.DownSpeed) + "&";
-                if(!x.Alpn.empty()) q += "alpn=" + join(x.Alpn, ",") + "&";
+                int up_mbps = x.UpSpeed > 0 ? x.UpSpeed : parseBandwidthMbpsValue(x.Up);
+                int down_mbps = x.DownSpeed > 0 ? x.DownSpeed : parseBandwidthMbpsValue(x.Down);
+                if(up_mbps > 0) q += "upmbps=" + std::to_string(up_mbps) + "&";
+                if(down_mbps > 0) q += "downmbps=" + std::to_string(down_mbps) + "&";
+                if(!x.Alpn.empty()) q += "alpn=" + urlEncode(join(x.Alpn, ",")) + "&";
                 if(!x.OBFS.empty()) q += "obfs=" + urlEncode(x.OBFS) + "&";
                 if(!q.empty() && q.back() == '&') q.pop_back();
-                proxyStr = "hysteria://" + hostname + ":" + port + "?" + q + "#" + urlEncode(remark);
+                proxyStr = "hysteria://" + hostport + (q.empty() ? "" : "?" + q) + "#" + urlEncode(remark);
             }
             break;
         case ProxyType::Hysteria2:
             if(!hy)
                 continue;
-            proxyStr = "hy2://" + password + "@" + hostname + ":" + port + "?";
+            proxyStr = "hy2://" + urlEncode(password) + "@" + hostport + "?";
             {
                 std::string q;
-                if(!x.SNI.empty()) q += "sni=" + x.SNI + "&";
-                else if(!host.empty()) q += "sni=" + host + "&";
-                if(!x.Ports.empty() && x.Ports != port) q += "mport=" + x.Ports + "&";
-                if(!x.OBFS.empty()) q += "obfs=" + x.OBFS + "&";
-                if(!x.OBFSParam.empty()) q += "obfs-password=" + x.OBFSParam + "&";
+                if(!x.SNI.empty()) q += "sni=" + urlEncode(x.SNI) + "&";
+                else if(!x.ServerName.empty()) q += "sni=" + urlEncode(x.ServerName) + "&";
+                else if(!host.empty()) q += "sni=" + urlEncode(host) + "&";
+                if(!x.Ports.empty() && x.Ports != port) q += "mport=" + urlEncode(x.Ports) + "&";
+                if(!x.OBFS.empty()) q += "obfs=" + urlEncode(x.OBFS) + "&";
+                if(!x.OBFSParam.empty()) q += "obfs-password=" + urlEncode(x.OBFSParam) + "&";
+                if(!x.Alpn.empty()) q += "alpn=" + urlEncode(join(x.Alpn, ",")) + "&";
                 if(!x.AllowInsecure.is_undef() && x.AllowInsecure.get()) q += "insecure=1&";
                 if(!q.empty() && q.back() == '&') q.pop_back();
-                proxyStr += q + "#" + urlEncode(remark);
+                proxyStr += q;
+                if(!proxyStr.empty() && proxyStr.back() == '?') proxyStr.pop_back();
+                proxyStr += "#" + urlEncode(remark);
             }
             break;
         case ProxyType::WireGuard:
@@ -1520,24 +2072,72 @@ std::string proxyToSingle(std::vector<Proxy> &nodes, int types, extra_settings &
                 if(x.Mtu) q += "mtu=" + std::to_string(x.Mtu) + "&";
                 if(!x.ClientId.empty()) q += "reserved=" + urlEncode(x.ClientId) + "&";
                 if(!q.empty() && q.back() == '&') q.pop_back();
-                proxyStr = "wireguard://" + urlEncode(x.PrivateKey) + "@" + hostname + ":" + port + "?" + q + "#" + urlEncode(remark);
+                proxyStr = "wireguard://" + urlEncode(x.PrivateKey) + "@" + hostport + (q.empty() ? "" : "?" + q) + "#" + urlEncode(remark);
             }
             break;
         case ProxyType::AnyTLS:
             if(!anytls)
                 continue;
-            proxyStr = "anytls://" + password + "@" + hostname + ":" + port + "?";
+            proxyStr = "anytls://" + urlEncode(password) + "@" + hostport + "?";
             if(!x.SNI.empty())
                 proxyStr += "sni=" + urlEncode(x.SNI) + "&";
+            else if(!x.ServerName.empty())
+                proxyStr += "sni=" + urlEncode(x.ServerName) + "&";
+            else if(!host.empty())
+                proxyStr += "sni=" + urlEncode(host) + "&";
+            if(!x.Fingerprint.empty())
+                proxyStr += "fp=" + urlEncode(x.Fingerprint) + "&";
+            if(!x.Alpn.empty())
+                proxyStr += "alpn=" + urlEncode(join(x.Alpn, ",")) + "&";
+            if(!x.UDP.is_undef())
+                proxyStr += std::string("udp=") + (x.UDP.get() ? "1" : "0") + "&";
             if(!x.AllowInsecure.is_undef() && x.AllowInsecure.get())
                 proxyStr += "insecure=1&";
             if(proxyStr.back() == '&' || proxyStr.back() == '?')
                 proxyStr.pop_back();
             proxyStr += "#" + urlEncode(remark);
             break;
+        case ProxyType::OneSocks:
+            if(!os)
+                continue;
+            {
+                std::string q;
+                if(!method.empty()) q += "cipher=" + urlEncode(method) + "&";
+                if(!x.PaddingLen.empty()) q += "padding_len=" + urlEncode(x.PaddingLen) + "&";
+                if(!x.UDPOverTCP.is_undef()) q += std::string("uot=") + (x.UDPOverTCP.get() ? "1" : "0") + "&";
+                if(x.UDPOverTCPVersion > 0) q += "uot-version=" + std::to_string(x.UDPOverTCPVersion) + "&";
+                if(!x.UDP.is_undef()) q += std::string("udp=") + (x.UDP.get() ? "1" : "0") + "&";
+                if(!x.E.is_undef()) q += std::string("e=") + (x.E.get() ? "1" : "0") + "&";
+                if(!x.H.empty()) q += "h=" + urlEncode(x.H) + "&";
+                if(!q.empty() && q.back() == '&') q.pop_back();
+                proxyStr = "os://" + urlEncode(password) + "@" + hostport + (q.empty() ? "" : "?" + q) + "#" + urlEncode(remark);
+            }
+            break;
+        case ProxyType::HeySocks:
+            if(!hs)
+                continue;
+            {
+                std::string q;
+                if(!method.empty()) q += "cipher=" + urlEncode(method) + "&";
+                if(!x.PaddingLen.empty()) q += "padding_len=" + urlEncode(x.PaddingLen) + "&";
+                if(!x.FakeNetTCP.empty()) q += "fake-tcp=" + urlEncode(x.FakeNetTCP) + "&";
+                if(!x.FakeNetUDP.empty()) q += "fake-udp=" + urlEncode(x.FakeNetUDP) + "&";
+                if(!x.FakeNet.empty()) q += "fake_net=" + urlEncode(x.FakeNet) + "&";
+                if(!x.Path.empty()) q += "path=" + urlEncode(x.Path) + "&";
+                if(!x.UDPOverTCP.is_undef()) q += std::string("uot=") + (x.UDPOverTCP.get() ? "1" : "0") + "&";
+                if(x.UDPOverTCPVersion > 0) q += "uot-version=" + std::to_string(x.UDPOverTCPVersion) + "&";
+                if(!x.UDP.is_undef()) q += std::string("udp=") + (x.UDP.get() ? "1" : "0") + "&";
+                if(!x.E.is_undef()) q += std::string("e=") + (x.E.get() ? "1" : "0") + "&";
+                if(!x.H.empty()) q += "h=" + urlEncode(x.H) + "&";
+                if(!q.empty() && q.back() == '&') q.pop_back();
+                proxyStr = "heysocks://" + urlEncode(password) + "@" + hostport + (q.empty() ? "" : "?" + q) + "#" + urlEncode(remark);
+            }
+            break;
         default:
+            recordGenerationOutcome(ext.generation_stats, x.Type, false);
             continue;
         }
+        recordGenerationOutcome(ext.generation_stats, x.Type, true);
         allLinks += proxyStr + "\n";
     }
 
@@ -2671,28 +3271,6 @@ static rapidjson::Value buildSingBoxTransport(const Proxy& proxy, rapidjson::Mem
                 transport.AddMember("headers", headers, allocator);
             break;
         }
-        case "splithttp"_hash:
-        case "xhttp"_hash:
-        {
-            transport.AddMember("type", "xhttp", allocator);
-            if (proxy.Path.empty())
-                transport.AddMember("path", "/", allocator);
-            else
-                transport.AddMember("path", rapidjson::StringRef(proxy.Path.c_str()), allocator);
-            if (!proxy.Host.empty())
-                transport.AddMember("host", rapidjson::StringRef(proxy.Host.c_str()), allocator);
-            else if (!proxy.ServerName.empty())
-                transport.AddMember("host", rapidjson::StringRef(proxy.ServerName.c_str()), allocator);
-
-            rapidjson::Value headers(rapidjson::kObjectType);
-            if (!proxy.Host.empty())
-                headers.AddMember("Host", rapidjson::StringRef(proxy.Host.c_str()), allocator);
-            else if (!proxy.ServerName.empty())
-                headers.AddMember("Host", rapidjson::StringRef(proxy.ServerName.c_str()), allocator);
-            if (!headers.ObjectEmpty())
-                transport.AddMember("headers", headers, allocator);
-            break;
-        }
         default:
             break;
     }
@@ -2701,19 +3279,54 @@ static rapidjson::Value buildSingBoxTransport(const Proxy& proxy, rapidjson::Mem
 
 static void addSingBoxCommonMembers(rapidjson::Value &proxy, const Proxy &x, const rapidjson::GenericStringRef<rapidjson::Value::Ch> &type, rapidjson::MemoryPoolAllocator<> &allocator)
 {
+    std::string clean_host = stripHostBrackets(x.Hostname);
     proxy.AddMember("type", type, allocator);
-    proxy.AddMember("tag", rapidjson::StringRef(x.Remark.c_str()), allocator);
-    proxy.AddMember("server", rapidjson::StringRef(x.Hostname.c_str()), allocator);
+    proxy.AddMember("tag", rapidjson::Value(x.Remark.c_str(), allocator), allocator);
+    proxy.AddMember("server", rapidjson::Value(clean_host.c_str(), allocator), allocator);
     proxy.AddMember("server_port", x.Port, allocator);
 }
 
-static rapidjson::Value stringArrayToJsonArray(const std::string &array, const std::string &delimiter, rapidjson::MemoryPoolAllocator<> &allocator)
+static void emitSingBoxUoT(rapidjson::Value &proxy, const Proxy &x, rapidjson::MemoryPoolAllocator<> &allocator)
 {
-    rapidjson::Value result(rapidjson::kArrayType);
-    string_array vArray = split(array, delimiter);
-    for (const auto &x : vArray)
-        result.PushBack(rapidjson::Value(trim(x).c_str(), allocator), allocator);
-    return result;
+    if (x.UDPOverTCP.is_undef() || !x.UDPOverTCP.get())
+        return;
+    if (x.UDPOverTCPVersion > 0)
+    {
+        rapidjson::Value uot(rapidjson::kObjectType);
+        uot.AddMember("enabled", true, allocator);
+        uot.AddMember("version", x.UDPOverTCPVersion, allocator);
+        proxy.AddMember("udp_over_tcp", uot, allocator);
+    }
+    else
+    {
+        proxy.AddMember("udp_over_tcp", true, allocator);
+    }
+}
+
+static bool isSingBoxSupportedProxy(const Proxy &x)
+{
+    switch (x.Type)
+    {
+    case ProxyType::Shadowsocks:
+    case ProxyType::VMess:
+    case ProxyType::Trojan:
+    case ProxyType::Hysteria:
+    case ProxyType::Hysteria2:
+    case ProxyType::HTTP:
+    case ProxyType::HTTPS:
+    case ProxyType::SOCKS5:
+    case ProxyType::AnyTLS:
+    case ProxyType::OneSocks:
+    case ProxyType::HeySocks:
+    case ProxyType::TUIC:
+        return true;
+    case ProxyType::VLESS:
+        return x.TransferProtocol != "xhttp" && x.TransferProtocol != "splithttp";
+    case ProxyType::WireGuard:
+        return !x.PrivateKey.empty() && !x.PublicKey.empty() && (!x.SelfIP.empty() || !x.SelfIPv6.empty());
+    default:
+        return false;
+    }
 }
 
 static rapidjson::Value stringArrayToJsonArray(const string_array &array, rapidjson::MemoryPoolAllocator<> &allocator)
@@ -2727,17 +3340,22 @@ static rapidjson::Value stringArrayToJsonArray(const string_array &array, rapidj
 static rapidjson::Value buildSingBoxHysteria2ServerPorts(const std::string &ports, rapidjson::MemoryPoolAllocator<> &allocator)
 {
     rapidjson::Value result(rapidjson::kArrayType);
-    string_array port_list = split(ports, ",");
+    std::string normalized = replaceAllDistinct(ports, "/", ",");
+    normalized = replaceAllDistinct(normalized, ";", ",");
+    string_array port_list = split(normalized, ",");
     for (const auto &raw_port : port_list)
     {
         std::string port_entry = trim(raw_port);
         if (port_entry.empty())
             continue;
 
+        std::replace(port_entry.begin(), port_entry.end(), '-', ':');
         const bool is_single_port = std::all_of(port_entry.begin(), port_entry.end(), [](unsigned char ch) { return std::isdigit(ch); });
         if (is_single_port)
             port_entry = port_entry + ":" + port_entry;
 
+        if (port_entry.find(':') == std::string::npos)
+            continue;
         result.PushBack(rapidjson::Value(port_entry.c_str(), allocator), allocator);
     }
     return result;
@@ -2760,6 +3378,12 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json, std::v
 
     for (Proxy &x : nodes)
     {
+        if (!isSingBoxSupportedProxy(x))
+        {
+            recordGenerationOutcome(ext.generation_stats, x.Type, false);
+            continue;
+        }
+
         std::string type = getProxyTypeName(x.Type);
         if (ext.append_proxy_type)
             x.Remark = "[" + type + "] " + x.Remark;
@@ -2778,38 +3402,14 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json, std::v
                 addSingBoxCommonMembers(proxy, x, "shadowsocks", allocator);
                 proxy.AddMember("method", rapidjson::StringRef(x.EncryptMethod.c_str()), allocator);
                 proxy.AddMember("password", rapidjson::StringRef(x.Password.c_str()), allocator);
-                if (!x.UDPOverTCP.is_undef() && x.UDPOverTCP.get())
-                {
-                    if (x.UDPOverTCPVersion != 0)
-                    {
-                        rapidjson::Value uot(rapidjson::kObjectType);
-                        uot.AddMember("enabled", true, allocator);
-                        uot.AddMember("version", x.UDPOverTCPVersion, allocator);
-                        proxy.AddMember("udp_over_tcp", uot, allocator);
-                    }
-                    else
-                    {
-                        proxy.AddMember("udp_over_tcp", true, allocator);
-                    }
-                }
+                emitSingBoxUoT(proxy, x, allocator);
                 if(!x.Plugin.empty() && !x.PluginOption.empty())
                 {
-                    if (x.Plugin == "simple-obfs")
+                    if (x.Plugin == "simple-obfs" || x.Plugin == "obfs")
                         x.Plugin = "obfs-local";
                     proxy.AddMember("plugin", rapidjson::StringRef(x.Plugin.c_str()), allocator);
                     proxy.AddMember("plugin_opts", rapidjson::StringRef(x.PluginOption.c_str()), allocator);
                 }
-                break;
-            }
-            case ProxyType::ShadowsocksR:
-            {
-                addSingBoxCommonMembers(proxy, x, "shadowsocksr", allocator);
-                proxy.AddMember("method", rapidjson::StringRef(x.EncryptMethod.c_str()), allocator);
-                proxy.AddMember("password", rapidjson::StringRef(x.Password.c_str()), allocator);
-                proxy.AddMember("protocol", rapidjson::StringRef(x.Protocol.c_str()), allocator);
-                proxy.AddMember("protocol_param", rapidjson::StringRef(x.ProtocolParam.c_str()), allocator);
-                proxy.AddMember("obfs", rapidjson::StringRef(x.OBFS.c_str()), allocator);
-                proxy.AddMember("obfs_param", rapidjson::StringRef(x.OBFSParam.c_str()), allocator);
                 break;
             }
             case ProxyType::VMess:
@@ -2857,7 +3457,8 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json, std::v
                 proxy.AddMember("private_key", rapidjson::StringRef(x.PrivateKey.c_str()), allocator);
 
                 rapidjson::Value peer(rapidjson::kObjectType);
-                peer.AddMember("address", rapidjson::StringRef(x.Hostname.c_str()), allocator);
+                std::string clean_host = stripHostBrackets(x.Hostname);
+                peer.AddMember("address", rapidjson::Value(clean_host.c_str(), allocator), allocator);
                 peer.AddMember("port", x.Port, allocator);
                 peer.AddMember("public_key", rapidjson::StringRef(x.PublicKey.c_str()), allocator);
                 if (!x.PreSharedKey.empty())
@@ -2865,7 +3466,18 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json, std::v
 
                 if (!x.AllowedIPs.empty())
                 {
-                    auto allowed_ips = stringArrayToJsonArray(x.AllowedIPs, ",", allocator);
+                    rapidjson::Value allowed_ips(rapidjson::kArrayType);
+                    for (const std::string &cidr : split(x.AllowedIPs, ","))
+                    {
+                        std::string trimmed = trim(cidr);
+                        if (!trimmed.empty())
+                            allowed_ips.PushBack(rapidjson::Value(trimmed.c_str(), allocator), allocator);
+                    }
+                    if (allowed_ips.Empty())
+                    {
+                        allowed_ips.PushBack("0.0.0.0/0", allocator);
+                        allowed_ips.PushBack("::/0", allocator);
+                    }
                     peer.AddMember("allowed_ips", allowed_ips, allocator);
                 }
                 else
@@ -2878,8 +3490,14 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json, std::v
 
                 if (!x.ClientId.empty())
                 {
-                    auto reserved = stringArrayToJsonArray(x.ClientId, ",", allocator);
-                    peer.AddMember("reserved", reserved, allocator);
+                    std::vector<uint8_t> reserved_bytes = parseWireGuardReservedBytes(x.ClientId);
+                    if (!reserved_bytes.empty())
+                    {
+                        rapidjson::Value reserved(rapidjson::kArrayType);
+                        for (uint8_t byte_val : reserved_bytes)
+                            reserved.PushBack(static_cast<unsigned int>(byte_val), allocator);
+                        peer.AddMember("reserved", reserved, allocator);
+                    }
                 }
 
                 rapidjson::Value peers(rapidjson::kArrayType);
@@ -2892,10 +3510,14 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json, std::v
             case ProxyType::Hysteria:
             {
                 addSingBoxCommonMembers(proxy, x, "hysteria", allocator);
-                if (!x.Up.empty())
-                    proxy.AddMember("up_mbps", x.UpSpeed, allocator);
-                if (!x.Down.empty())
-                    proxy.AddMember("down_mbps", x.DownSpeed, allocator);
+                if (!x.Ports.empty())
+                    proxy.AddMember("server_ports", buildSingBoxHysteria2ServerPorts(x.Ports, allocator), allocator);
+                int up_mbps = x.UpSpeed > 0 ? x.UpSpeed : parseBandwidthMbpsValue(x.Up);
+                int down_mbps = x.DownSpeed > 0 ? x.DownSpeed : parseBandwidthMbpsValue(x.Down);
+                if (up_mbps > 0)
+                    proxy.AddMember("up_mbps", up_mbps, allocator);
+                if (down_mbps > 0)
+                    proxy.AddMember("down_mbps", down_mbps, allocator);
                 if (!x.OBFS.empty())
                 {
                     proxy.AddMember("obfs", rapidjson::StringRef(x.OBFS.c_str()), allocator);
@@ -2913,6 +3535,8 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json, std::v
                     proxy.AddMember("recv_window", x.RecvWindow, allocator);
                 if (!x.DisableMtuDiscovery.is_undef())
                     proxy.AddMember("disable_mtu_discovery", x.DisableMtuDiscovery.get(), allocator);
+                if (x.HopInterval)
+                    proxy.AddMember("hop_interval", rapidjson::Value(formatSingBoxInterval(x.HopInterval).c_str(), allocator), allocator);
                 break;
             }
             case ProxyType::Hysteria2:
@@ -2920,10 +3544,12 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json, std::v
                 addSingBoxCommonMembers(proxy, x, "hysteria2", allocator);
                 if (!x.Ports.empty())
                     proxy.AddMember("server_ports", buildSingBoxHysteria2ServerPorts(x.Ports, allocator), allocator);
-                if (!x.Up.empty())
-                    proxy.AddMember("up_mbps", x.UpSpeed, allocator);
-                if (!x.Down.empty())
-                    proxy.AddMember("down_mbps", x.DownSpeed, allocator);
+                int up_mbps = x.UpSpeed > 0 ? x.UpSpeed : parseBandwidthMbpsValue(x.Up);
+                int down_mbps = x.DownSpeed > 0 ? x.DownSpeed : parseBandwidthMbpsValue(x.Down);
+                if (up_mbps > 0)
+                    proxy.AddMember("up_mbps", up_mbps, allocator);
+                if (down_mbps > 0)
+                    proxy.AddMember("down_mbps", down_mbps, allocator);
                 if (!x.OBFS.empty())
                 {
                     rapidjson::Value obfs(rapidjson::kObjectType);
@@ -2942,27 +3568,27 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json, std::v
             case ProxyType::HTTPS:
             {
                 addSingBoxCommonMembers(proxy, x, "http", allocator);
-                proxy.AddMember("username", rapidjson::StringRef(x.Username.c_str()), allocator);
-                proxy.AddMember("password", rapidjson::StringRef(x.Password.c_str()), allocator);
+                if (!x.Username.empty())
+                    proxy.AddMember("username", rapidjson::StringRef(x.Username.c_str()), allocator);
+                if (!x.Password.empty())
+                    proxy.AddMember("password", rapidjson::StringRef(x.Password.c_str()), allocator);
                 break;
             }
             case ProxyType::SOCKS5:
             {
                 addSingBoxCommonMembers(proxy, x, "socks", allocator);
                 proxy.AddMember("version", "5", allocator);
-                proxy.AddMember("username", rapidjson::StringRef(x.Username.c_str()), allocator);
-                proxy.AddMember("password", rapidjson::StringRef(x.Password.c_str()), allocator);
+                if (!x.Username.empty())
+                    proxy.AddMember("username", rapidjson::StringRef(x.Username.c_str()), allocator);
+                if (!x.Password.empty())
+                    proxy.AddMember("password", rapidjson::StringRef(x.Password.c_str()), allocator);
                 break;
             }
             case ProxyType::AnyTLS:
             {
                 addSingBoxCommonMembers(proxy, x, "anytls", allocator);
-                rapidjson::Value users(rapidjson::kArrayType);
-                rapidjson::Value user(rapidjson::kObjectType);
-                user.AddMember("username", "sekai", allocator);
-                user.AddMember("password", rapidjson::StringRef(x.Password.c_str()), allocator);
-                users.PushBack(user, allocator);
-                proxy.AddMember("users", users, allocator);
+                if (!x.Password.empty())
+                    proxy.AddMember("password", rapidjson::StringRef(x.Password.c_str()), allocator);
                 break;
             }
             case ProxyType::VLESS:
@@ -2986,22 +3612,10 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json, std::v
             case ProxyType::OneSocks:
             {
                 addSingBoxCommonMembers(proxy, x, "onesocks", allocator);
-                proxy.AddMember("cipher", rapidjson::StringRef(x.EncryptMethod.c_str()), allocator);
+                if (!x.EncryptMethod.empty())
+                    proxy.AddMember("cipher", rapidjson::StringRef(x.EncryptMethod.c_str()), allocator);
                 proxy.AddMember("password", rapidjson::StringRef(x.Password.c_str()), allocator);
-                if (!x.UDPOverTCP.is_undef() && x.UDPOverTCP.get())
-                {
-                    if (x.UDPOverTCPVersion != 0)
-                    {
-                        rapidjson::Value uot(rapidjson::kObjectType);
-                        uot.AddMember("enabled", true, allocator);
-                        uot.AddMember("version", x.UDPOverTCPVersion, allocator);
-                        proxy.AddMember("udp_over_tcp", uot, allocator);
-                    }
-                    else
-                    {
-                        proxy.AddMember("udp_over_tcp", true, allocator);
-                    }
-                }
+                emitSingBoxUoT(proxy, x, allocator);
                 if (!x.PaddingLen.empty())
                     proxy.AddMember("padding_len", rapidjson::StringRef(x.PaddingLen.c_str()), allocator);
                 if (!x.E.is_undef())
@@ -3013,35 +3627,32 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json, std::v
             case ProxyType::HeySocks:
             {
                 addSingBoxCommonMembers(proxy, x, "heysocks-xhttp", allocator);
-                proxy.AddMember("cipher", rapidjson::StringRef(x.EncryptMethod.c_str()), allocator);
+                if (!x.EncryptMethod.empty())
+                    proxy.AddMember("cipher", rapidjson::StringRef(x.EncryptMethod.c_str()), allocator);
                 proxy.AddMember("password", rapidjson::StringRef(x.Password.c_str()), allocator);
-                if (!x.UDPOverTCP.is_undef() && x.UDPOverTCP.get())
-                {
-                    if (x.UDPOverTCPVersion != 0)
-                    {
-                        rapidjson::Value uot(rapidjson::kObjectType);
-                        uot.AddMember("enabled", true, allocator);
-                        uot.AddMember("version", x.UDPOverTCPVersion, allocator);
-                        proxy.AddMember("udp_over_tcp", uot, allocator);
-                    }
-                    else
-                    {
-                        proxy.AddMember("udp_over_tcp", true, allocator);
-                    }
-                }
+                emitSingBoxUoT(proxy, x, allocator);
                 if (!x.PaddingLen.empty())
                     proxy.AddMember("padding_len", rapidjson::StringRef(x.PaddingLen.c_str()), allocator);
                 if (!x.FakeNetTCP.empty() || !x.FakeNetUDP.empty())
                 {
                     rapidjson::Value fn(rapidjson::kObjectType);
-                    fn.AddMember("tcp", rapidjson::StringRef(x.FakeNetTCP.c_str()), allocator);
-                    fn.AddMember("udp", rapidjson::StringRef(x.FakeNetUDP.c_str()), allocator);
+                    if (!x.FakeNetTCP.empty())
+                        fn.AddMember("tcp", rapidjson::StringRef(x.FakeNetTCP.c_str()), allocator);
+                    if (!x.FakeNetUDP.empty())
+                        fn.AddMember("udp", rapidjson::StringRef(x.FakeNetUDP.c_str()), allocator);
                     proxy.AddMember("fake_net", fn, allocator);
                 }
                 else if (!x.FakeNet.empty())
-                    proxy.AddMember("fake_net", rapidjson::StringRef(x.FakeNet.c_str()), allocator);
-                if (!x.Path.empty())
-                    proxy.AddMember("path", rapidjson::StringRef(x.Path.c_str()), allocator);
+                {
+                    auto fn_pairs = parseFakeNetMap(x.FakeNet);
+                    if (!fn_pairs.empty())
+                    {
+                        rapidjson::Value fn(rapidjson::kObjectType);
+                        for (const auto &kv : fn_pairs)
+                            fn.AddMember(rapidjson::Value(kv.first.c_str(), allocator), rapidjson::Value(kv.second.c_str(), allocator), allocator);
+                        proxy.AddMember("fake_net", fn, allocator);
+                    }
+                }
                 if (!x.E.is_undef())
                     proxy.AddMember("e", x.E.get(), allocator);
                 if (!x.H.empty())
@@ -3059,14 +3670,13 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json, std::v
                     proxy.AddMember("udp_relay_mode", rapidjson::StringRef(x.UdpRelayMode.c_str()), allocator);
                 if (!x.ReduceRtt.is_undef() && x.ReduceRtt.get())
                     proxy.AddMember("zero_rtt_handshake", true, allocator);
-                if (x.RequestTimeout > 0)
-                    proxy.AddMember("request_timeout", x.RequestTimeout, allocator);
                 break;
             }
             default:
                 continue;
         }
-        if (x.TLSSecure)
+        const bool needs_tls = x.TLSSecure || x.Type == ProxyType::HTTPS || x.Type == ProxyType::AnyTLS || x.Type == ProxyType::Hysteria || x.Type == ProxyType::Hysteria2 || x.Type == ProxyType::TUIC;
+        if (needs_tls)
         {
             rapidjson::Value tls(rapidjson::kObjectType);
             tls.AddMember("enabled", true, allocator);
@@ -3131,6 +3741,7 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json, std::v
         }
         nodelist.push_back(x);
         remarks_list.emplace_back(x.Remark);
+        recordGenerationOutcome(ext.generation_stats, x.Type, true);
         if (x.Type == ProxyType::WireGuard)
             endpoints.PushBack(proxy, allocator);
         else
@@ -3159,6 +3770,7 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json, std::v
             case ProxyGroupType::URLTest:
             case ProxyGroupType::Fallback:
             case ProxyGroupType::LoadBalance:
+            case ProxyGroupType::Smart:
             {
                 type = "urltest";
                 break;
@@ -3184,10 +3796,12 @@ void proxyToSingBox(std::vector<Proxy> &nodes, rapidjson::Document &json, std::v
         }
         group.AddMember("outbounds", group_outbounds, allocator);
 
-        if (x.Type == ProxyGroupType::URLTest)
+        if (type == "urltest")
         {
-            group.AddMember("url", rapidjson::Value(x.Url.c_str(), allocator), allocator);
-            group.AddMember("interval", rapidjson::Value(formatSingBoxInterval(x.Interval).c_str(), allocator), allocator);
+            if (!x.Url.empty())
+                group.AddMember("url", rapidjson::Value(x.Url.c_str(), allocator), allocator);
+            if (x.Interval > 0)
+                group.AddMember("interval", rapidjson::Value(formatSingBoxInterval(x.Interval).c_str(), allocator), allocator);
             if (x.Tolerance > 0)
                 group.AddMember("tolerance", x.Tolerance, allocator);
         }

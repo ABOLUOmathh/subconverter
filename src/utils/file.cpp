@@ -29,18 +29,13 @@ std::string fileGet(const std::string &path, bool scope_limit)
     {
         std::fseek(fp, 0, SEEK_END);
         long tot = std::ftell(fp);
-        /*
-        char *data = new char[tot + 1];
-        data[tot] = '\0';
-        std::rewind(fp);
-        std::fread(&data[0], 1, tot, fp);
-        std::fclose(fp);
-        content.assign(data, tot);
-        delete[] data;
-        */
-        content.resize(tot);
-        std::rewind(fp);
-        std::fread(&content[0], 1, tot, fp);
+        if(tot > 0)
+        {
+            content.resize(static_cast<size_t>(tot));
+            std::rewind(fp);
+            size_t read_bytes = std::fread(&content[0], 1, content.size(), fp);
+            content.resize(read_bytes);
+        }
         std::fclose(fp);
     }
 
@@ -104,7 +99,9 @@ int fileWrite(const std::string &path, const std::string &content, bool overwrit
     */
     const char *mode = overwrite ? "wb" : "ab";
     std::FILE *fp = std::fopen(path.c_str(), mode);
-    std::fwrite(content.c_str(), 1, content.size(), fp);
-    std::fclose(fp);
-    return 0;
+    if(!fp)
+        return -1;
+    size_t written = content.empty() ? 0 : std::fwrite(content.c_str(), 1, content.size(), fp);
+    int close_rc = std::fclose(fp);
+    return (written == content.size() && close_rc == 0) ? 0 : -1;
 }

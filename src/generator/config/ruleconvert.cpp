@@ -15,7 +15,7 @@ string_array Surge2RuleTypes = {basic_types, "IP-CIDR6", "USER-AGENT", "URL-REGE
 string_array SurgeRuleTypes = {basic_types, "IP-CIDR6", "USER-AGENT", "URL-REGEX", "AND", "OR", "NOT", "PROCESS-NAME", "IN-PORT", "DEST-PORT", "SRC-IP"};
 string_array QuanXRuleTypes = {basic_types, "USER-AGENT", "HOST", "HOST-SUFFIX", "HOST-KEYWORD"};
 string_array SurfRuleTypes = {basic_types, "IP-CIDR6", "PROCESS-NAME", "IN-PORT", "DEST-PORT", "SRC-IP"};
-string_array SingBoxRuleTypes = {basic_types, "IP-VERSION", "INBOUND", "PROTOCOL", "NETWORK", "GEOSITE", "SRC-GEOIP", "DOMAIN-REGEX", "PROCESS-NAME", "PROCESS-PATH", "PACKAGE-NAME", "PORT", "PORT-RANGE", "SRC-PORT", "SRC-PORT-RANGE", "USER", "USER-ID"};
+string_array SingBoxRuleTypes = {basic_types, "IP-VERSION", "INBOUND", "PROTOCOL", "NETWORK", "GEOSITE", "SRC-GEOIP", "DOMAIN-REGEX", "PROCESS-NAME", "PROCESS-PATH", "PACKAGE-NAME", "PORT", "PORT-RANGE", "SRC-PORT", "SRC-PORT-RANGE", "DEST-PORT", "DST-PORT", "USER", "USER-ID"};
 
 std::string convertRuleset(const std::string &content, int type)
 {
@@ -179,6 +179,7 @@ void rulesetToClash(YAML::Node &base_rule, std::vector<RulesetContent> &ruleset_
             }
             strLine = transformRuleToCommon(temp, strLine, rule_group);
             allRules.emplace_back(strLine);
+            total_rules++;
         }
     }
 
@@ -470,30 +471,63 @@ void rulesetToSurge(INIReader &base_rule, std::vector<RulesetContent> &ruleset_c
     }
 }
 
+static std::string normalizeSingBoxRuleKey(const std::string &raw_type)
+{
+    std::string type = toLower(trim(raw_type));
+    type = replaceAllDistinct(type, "-", "_");
+    type = replaceAllDistinct(type, "ip_cidr6", "ip_cidr");
+    type = replaceAllDistinct(type, "src_", "source_");
+    if(type == "dest_port" || type == "dst_port")
+        type = "port";
+    return type;
+}
+
+static bool isSingBoxCaseSensitiveKey(const std::string &key)
+{
+    return key == "process_name" || key == "process_path" || key == "package_name" || key == "domain_regex" || key == "user";
+}
+
+static bool isNumericPortKey(const std::string &key)
+{
+    return key == "port" || key == "source_port" || key == "ip_version" || key == "user_id";
+}
+
+static void addSingBoxRuleValue(rapidjson::Value &arr, const std::string &key, const std::string &val, rapidjson::MemoryPoolAllocator<> &allocator)
+{
+    std::string trimmed = trim(val);
+    if(trimmed.empty())
+        return;
+    if(isNumericPortKey(key) && std::all_of(trimmed.begin(), trimmed.end(), [](unsigned char ch) { return std::isdigit(ch); }))
+    {
+        arr.PushBack(to_int(trimmed, 0), allocator);
+        return;
+    }
+    std::string out = isSingBoxCaseSensitiveKey(key) ? trimmed : toLower(trimmed);
+    arr.PushBack(rapidjson::Value(out.c_str(), allocator), allocator);
+}
+
 static rapidjson::Value transformRuleToSingBox(std::vector<std::string_view> &args, const std::string& rule, const std::string &group, rapidjson::MemoryPoolAllocator<>& allocator)
 {
     args.clear();
     split(args, rule, ',');
     if (args.size() < 2) return rapidjson::Value(rapidjson::kObjectType);
-    auto type = toLower(std::string(args[0]));
-    auto value = toLower(std::string(args[1]));
-//    std::string_view option;
-//    if (args.size() >= 3) option = args[2];
+    std::string type = normalizeSingBoxRuleKey(std::string(args[0]));
+    std::string raw_value = trim(std::string(args[1]));
 
     rapidjson::Value rule_obj(rapidjson::kObjectType);
-    type = replaceAllDistinct(type, "-", "_");
-    type = replaceAllDistinct(type, "ip_cidr6", "ip_cidr");
-    type = replaceAllDistinct(type, "src_", "source_");
     if (type == "match" || type == "final")
     {
-        rule_obj.AddMember("outbound", rapidjson::Value(value.data(), value.size(), allocator), allocator);
+        rule_obj.AddMember("outbound", rapidjson::Value(toLower(raw_value).c_str(), allocator), allocator);
     }
     else
     {
         rapidjson::Value arr(rapidjson::kArrayType);
-        arr.PushBack(rapidjson::Value(value.c_str(), allocator), allocator);
-        rule_obj.AddMember(rapidjson::Value(type.c_str(), allocator), arr, allocator);
-        rule_obj.AddMember("outbound", rapidjson::Value(group.c_str(), allocator), allocator);
+        addSingBoxRuleValue(arr, type, raw_value, allocator);
+        if(!arr.Empty())
+        {
+            rule_obj.AddMember(rapidjson::Value(type.c_str(), allocator), arr, allocator);
+            rule_obj.AddMember("outbound", rapidjson::Value(group.c_str(), allocator), allocator);
+        }
     }
     return rule_obj;
 }
@@ -504,19 +538,24 @@ static void appendSingBoxRule(std::vector<std::string_view> &args, rapidjson::Va
     args.clear();
     split(args, rule, ',');
     if (args.size() < 2) return;
-    auto type = args[0];
-//    std::string_view option;
-//    if (args.size() >= 3) option = args[2];
+    std::string upper_type = toUpper(trim(std::string(args[0])));
 
-    if (none_of(SingBoxRuleTypes, [&](const std::string& t){ return type == t; }))
+    if (none_of(SingBoxRuleTypes, [&](const std::string& t){ return upper_type == t; }))
         return;
 
-    auto realType = toLower(std::string(type));
-    auto value = toLower(std::string(args[1]));
-    realType = replaceAllDistinct(realType, "-", "_");
-    realType = replaceAllDistinct(realType, "ip_cidr6", "ip_cidr");
+    std::string realType = normalizeSingBoxRuleKey(upper_type);
+    std::string val = trim(std::string(args[1]));
+    if(val.empty())
+        return;
+    if(isNumericPortKey(realType) && std::all_of(val.begin(), val.end(), [](unsigned char ch) { return std::isdigit(ch); }))
+    {
+        rules | AppendToArray(realType.c_str(), rapidjson::Value(to_int(val, 0)), allocator);
+        return;
+    }
+    if(!isSingBoxCaseSensitiveKey(realType))
+        val = toLower(val);
 
-    rules | AppendToArray(realType.c_str(), rapidjson::Value(value.c_str(), value.size(), allocator), allocator);
+    rules | AppendToArray(realType.c_str(), rapidjson::Value(val.c_str(), val.size(), allocator), allocator);
 }
 
 void rulesetToSingBox(rapidjson::Document &base_rule, std::vector<RulesetContent> &ruleset_content_array, bool overwrite_original_rules)
@@ -600,6 +639,7 @@ void rulesetToSingBox(rapidjson::Document &base_rule, std::vector<RulesetContent
                 strLine = trimWhitespace(strLine);
             }
             appendSingBoxRule(temp, rule, strLine, allocator);
+            total_rules++;
         }
         if (rule.ObjectEmpty()) continue;
         rule.AddMember("outbound", rapidjson::Value(rule_group.c_str(), allocator), allocator);
@@ -614,7 +654,7 @@ void rulesetToSingBox(rapidjson::Document &base_rule, std::vector<RulesetContent
 
     if (final.empty())
     {
-        if (base_rule["route"].HasMember("final") && !base_rule["route"]["final"].GetStringLength() == 0)
+        if (base_rule["route"].HasMember("final") && base_rule["route"]["final"].IsString() && base_rule["route"]["final"].GetStringLength() > 0)
             final = base_rule["route"]["final"].GetString();
         else
             final = "🐟 漏网之鱼";
