@@ -1,5 +1,9 @@
 #include <string>
 #include <cstdarg>
+#include <cstdint>
+#include <list>
+#include <memory>
+#include <unordered_map>
 
 /*
 #ifdef USE_STD_REGEX
@@ -11,6 +15,92 @@ using jp = jpcre2::select<char>;
 //#endif // USE_STD_REGEX
 
 #include "regexp.h"
+
+namespace {
+
+constexpr size_t kRegexCacheMaxEntries = 512;
+constexpr size_t kRegexCacheMaxPatternLength = 8192;
+
+struct RegexCacheKey
+{
+    std::string pattern;
+    std::string modifier;
+    jpcre2::Uint pcre2_opts = 0;
+
+    bool operator==(const RegexCacheKey &other) const noexcept
+    {
+        return pcre2_opts == other.pcre2_opts &&
+               modifier == other.modifier &&
+               pattern == other.pattern;
+    }
+};
+
+struct RegexCacheKeyHash
+{
+    size_t operator()(const RegexCacheKey &key) const noexcept
+    {
+        size_t h = std::hash<std::string>{}(key.pattern);
+        h ^= std::hash<std::string>{}(key.modifier) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= std::hash<jpcre2::Uint>{}(key.pcre2_opts) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+struct CachedRegexEntry
+{
+    RegexCacheKey key;
+    std::unique_ptr<jp::Regex> regex;
+};
+
+class ThreadLocalRegexCache
+{
+public:
+    jp::Regex *get(const std::string &pattern, const std::string &modifier, jpcre2::Uint pcre2_opts)
+    {
+        if(pattern.size() > kRegexCacheMaxPatternLength)
+        {
+            uncached_.reset();
+            uncached_.setPattern(pattern).addModifier(modifier).addPcre2Option(pcre2_opts).compile();
+            return &uncached_;
+        }
+
+        RegexCacheKey key{pattern, modifier, pcre2_opts};
+        auto it = index_.find(key);
+        if(it != index_.end())
+        {
+            lru_.splice(lru_.begin(), lru_, it->second);
+            return it->second->regex.get();
+        }
+
+        auto compiled = std::make_unique<jp::Regex>();
+        compiled->setPattern(pattern).addModifier(modifier).addPcre2Option(pcre2_opts).compile();
+        std::unique_ptr<jp::Regex> stored = !*compiled ? nullptr : std::move(compiled);
+
+        if(lru_.size() >= kRegexCacheMaxEntries)
+        {
+            index_.erase(lru_.back().key);
+            lru_.pop_back();
+        }
+
+        lru_.push_front(CachedRegexEntry{std::move(key), std::move(stored)});
+        index_.emplace(lru_.front().key, lru_.begin());
+        return lru_.front().regex.get();
+    }
+
+private:
+    using ListType = std::list<CachedRegexEntry>;
+    ListType lru_;
+    std::unordered_map<RegexCacheKey, ListType::iterator, RegexCacheKeyHash> index_;
+    jp::Regex uncached_;
+};
+
+jp::Regex *getCompiledRegex(const std::string &pattern, const std::string &modifier, jpcre2::Uint pcre2_opts)
+{
+    thread_local ThreadLocalRegexCache cache;
+    return cache.get(pattern, modifier, pcre2_opts);
+}
+
+} // namespace
 
 /*
 #ifdef USE_STD_REGEX
@@ -133,36 +223,32 @@ int regGetMatch(const std::string &src, const std::string &match, size_t group_c
 */
 bool regMatch(const std::string &src, const std::string &match)
 {
-    jp::Regex reg;
-    reg.setPattern(match).addModifier("m").addPcre2Option(PCRE2_ANCHORED|PCRE2_ENDANCHORED|PCRE2_UTF).compile();
-    if(!reg)
+    jp::Regex *reg = getCompiledRegex(match, "m", PCRE2_ANCHORED|PCRE2_ENDANCHORED|PCRE2_UTF);
+    if(!reg || !*reg)
         return false;
-    return reg.match(src, "g");
+    return reg->match(src, "g");
 }
 
 bool regFind(const std::string &src, const std::string &match)
 {
-    jp::Regex reg;
-    reg.setPattern(match).addModifier("m").addPcre2Option(PCRE2_UTF|PCRE2_ALT_BSUX).compile();
-    if(!reg)
+    jp::Regex *reg = getCompiledRegex(match, "m", PCRE2_UTF|PCRE2_ALT_BSUX);
+    if(!reg || !*reg)
         return false;
-    return reg.match(src, "g");
+    return reg->match(src, "g");
 }
 
 std::string regReplace(const std::string &src, const std::string &match, const std::string &rep, bool global, bool multiline)
 {
-    jp::Regex reg;
-    reg.setPattern(match).addModifier(multiline ? "m" : "").addPcre2Option(PCRE2_UTF|PCRE2_MULTILINE|PCRE2_ALT_BSUX).compile();
-    if(!reg)
+    jp::Regex *reg = getCompiledRegex(match, multiline ? "m" : "", PCRE2_UTF|PCRE2_MULTILINE|PCRE2_ALT_BSUX);
+    if(!reg || !*reg)
         return src;
-    return reg.replace(src, rep, global ? "gEx" : "Ex");
+    return reg->replace(src, rep, global ? "gEx" : "Ex");
 }
 
 bool regValid(const std::string &reg)
 {
-    jp::Regex r;
-    r.setPattern(reg).addPcre2Option(PCRE2_UTF|PCRE2_ALT_BSUX).compile();
-    return !!r;
+    jp::Regex *r = getCompiledRegex(reg, "", PCRE2_UTF|PCRE2_ALT_BSUX);
+    return r != nullptr && !!*r;
 }
 
 int regGetMatch(const std::string &src, const std::string &match, size_t group_count, ...)
@@ -189,11 +275,12 @@ int regGetMatch(const std::string &src, const std::string &match, size_t group_c
 
 std::vector<std::string> regGetAllMatch(const std::string &src, const std::string &match, bool group_only)
 {
-    jp::Regex reg;
-    reg.setPattern(match).addModifier("m").addPcre2Option(PCRE2_UTF|PCRE2_ALT_BSUX).compile();
+    jp::Regex *reg = getCompiledRegex(match, "m", PCRE2_UTF|PCRE2_ALT_BSUX);
+    if(!reg || !*reg)
+        return {};
     jp::VecNum vec_num;
     jp::RegexMatch rm;
-    size_t count = rm.setRegexObject(&reg).setSubject(src).setNumberedSubstringVector(&vec_num).setModifier("gm").match();
+    size_t count = rm.setRegexObject(reg).setSubject(src).setNumberedSubstringVector(&vec_num).setModifier("gm").match();
     std::vector<std::string> result;
     if(!count)
         return result;

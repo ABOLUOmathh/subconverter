@@ -378,6 +378,22 @@ def main():
                 f"cache_subscription=60\n"
                 f"cache_config=300\n"
                 f"cache_ruleset=300\n"
+                f"cache_max_entries=4\n"
+                f"cache_max_age=86400\n"
+            )
+        outside_dir = os.path.join(workdir, "base_outside")
+        os.makedirs(outside_dir, exist_ok=True)
+        with open(os.path.join(outside_dir, "evil.yml"), "w", encoding="utf-8") as f:
+            f.write("sentinel_evil_key: true\n")
+        with open(os.path.join(workdir, "base", "prefix_bypass.ini"), "w", encoding="utf-8") as f:
+            f.write(
+                "[custom]\n"
+                "clash_rule_base=base_outside/evil.yml\n"
+                "enable_rule_generator=true\n"
+                "overwrite_original_rules=true\n"
+                f"ruleset=🎯 全球直连,http://127.0.0.1:{mock_port}/ruleset-cn.list\n"
+                "ruleset=🐟 漏网之鱼,[]FINAL\n"
+                "custom_proxy_group=!!import:snippets/groups.txt\n"
             )
         ext_singbox_ini = os.path.join(workdir, "base", "singbox_standalone.ini")
         with open(ext_singbox_ini, "w", encoding="utf-8") as f:
@@ -559,13 +575,36 @@ def main():
         assert_true(ex["nodes"]["total"] == 14 and ex["nodes"]["skipped"] == 3 and ex["nodes"]["generated"] == 11, f"explain counts mismatch: {ex['nodes']}")
         assert_true(set(ex["nodes"]["skipped_protocols"]) == {"SSR", "Snell", "VLESS"}, f"skipped_protocols mismatch: {ex['nodes']['skipped_protocols']}")
 
-        # 9. Concurrent singleflight + cache test
+        # 9. Concurrent singleflight + cache test + regex cache concurrency
         slow_src = urllib.parse.quote(f"http://127.0.0.1:{mock_port}/sub-slow", safe="")
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             futs = [pool.submit(http_get, f"{base_url}/sub?target=clash&url={slow_src}") for _ in range(4)]
             results = [f.result() for f in futs]
         assert_true(all(r[0] == 200 for r in results), f"concurrent fetch failure: {[r[0] for r in results]}")
         assert_true(state.hits.get("/sub-slow", 0) == 1, f"expected 1 upstream hit via singleflight, got {state.hits.get('/sub-slow')}")
+
+        # 9b. basePath boundary check (base_outside must not match base_path=base)
+        bp_cfg_param = urllib.parse.quote("base/prefix_bypass.ini", safe="")
+        status, _, bp_body = http_get(f"{base_url}/sub?target=clash&url={clash_src}&config={bp_cfg_param}")
+        assert_true(status == 200 and "sentinel_evil_key" not in bp_body, "basePath prefix bypass loaded external base!")
+
+        # 9c. Bounded disk cache eviction check (cache_max_entries=4)
+        for idx in range(8):
+            csrc = urllib.parse.quote(f"http://127.0.0.1:{mock_port}/sub-clash?cache_probe={idx}", safe="")
+            st_c, _, _ = http_get(f"{base_url}/sub?target=clash&url={csrc}")
+            assert_true(st_c == 200, f"cache probe {idx} failed: {st_c}")
+        cache_dir = os.path.join(workdir, "cache")
+        cache_bodies = [n for n in os.listdir(cache_dir) if not n.endswith("_header")]
+        assert_true(len(cache_bodies) <= 4, f"cache_max_entries=4 violated, found {len(cache_bodies)} body files")
+
+        # 9d. Concurrent multi-request regex & logging safety check
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [
+                pool.submit(http_get, f"{base_url}/sub?target={'singbox' if i % 2 else 'clash'}&emoji=true&url={clash_src}")
+                for i in range(8)
+            ]
+            c_results = [f.result() for f in futs]
+        assert_true(all(r[0] == 200 for r in c_results), f"concurrent multi-request failure: {[r[0] for r in c_results]}")
 
         # 10. Log redaction verification
         stop_subconverter()

@@ -61,6 +61,8 @@ struct Settings
     //cache system
     bool serveCacheOnFetchFail = false;
     int cacheSubscription = 60, cacheConfig = 300, cacheRuleset = 21600;
+    size_t cacheMaxEntries = 2048;
+    int cacheMaxAge = 604800;
 
     //limits
     size_t maxAllowedRulesets = 64, maxAllowedRules = 32768;

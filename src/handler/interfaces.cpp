@@ -297,9 +297,24 @@ std::string getRuleset(RESPONSE_CALLBACK_ARGS)
     return output_content;
 }
 
+bool isPathWithinBase(const std::string &path, const std::string &base)
+{
+    if(base.empty() || path.empty() || strFind(path, ".."))
+        return false;
+    if(!startsWith(path, base))
+        return false;
+    if(path.size() == base.size())
+        return true;
+    const char last = base.back();
+    if(last == '/' || last == '\\')
+        return true;
+    const char next = path[base.size()];
+    return next == '/' || next == '\\';
+}
+
 void checkExternalBase(const std::string &path, std::string &dest)
 {
-    if(isLink(path) || (startsWith(path, global.basePath) && fileExist(path)))
+    if(isLink(path) || (isPathWithinBase(path, global.basePath) && fileExist(path)))
         dest = path;
 }
 
@@ -362,7 +377,7 @@ bool isSafeExternalRuleSource(const std::string &src, bool authorized)
         return true;
     if (authorized)
         return fileExist(src);
-    if (startsWith(src, global.basePath) && !strFind(src, "..") && fileExist(src))
+    if (isPathWithinBase(src, global.basePath) && fileExist(src))
         return true;
     return false;
 }
@@ -1791,9 +1806,12 @@ std::string subInfoToMessage(std::string subinfo)
     if(expiry != 0)
     {
         char buffer[30];
-        struct tm *dt = localtime(&expiry);
-        strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M", dt);
-        expirydata.assign(buffer);
+        std::tm dt {};
+        if(safeLocaltime(expiry, dt))
+        {
+            strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M", &dt);
+            expirydata.assign(buffer);
+        }
     }
     if(useddata == "N/A" && totaldata == "N/A" && expirydata == "N/A")
         retdata = "Not Available";

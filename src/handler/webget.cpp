@@ -4,10 +4,13 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdio>
+#include <ctime>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #include <curl/curl.h>
 
@@ -72,6 +75,106 @@ size_t effectiveCurlPoolCapacity()
 {
     const int threads = global.maxConcurThreads > 0 ? global.maxConcurThreads : 4;
     return static_cast<size_t>(std::clamp(threads * 4, 8, 64));
+}
+
+struct CacheEntryMeta
+{
+    std::string key;
+    bool has_body = false;
+    bool has_header = false;
+    std::time_t mtime = 0;
+};
+
+std::atomic<uint64_t> gCacheWrites {0};
+std::atomic<std::time_t> gLastPruneTime {0};
+
+void removeCachePair(const std::string &key)
+{
+    std::remove(("cache/" + key).c_str());
+    std::remove(("cache/" + key + "_header").c_str());
+}
+
+void pruneCacheLocked(const std::string &keep_key)
+{
+    const size_t max_entries = global.cacheMaxEntries;
+    const int configured_max_age = global.cacheMaxAge;
+    if(max_entries == 0 && configured_max_age <= 0)
+        return;
+
+    std::map<std::string, CacheEntryMeta> entries;
+    operateFiles("cache", [&](const std::string &file) {
+        if(endsWith(file, "_header") && file.size() > 7)
+        {
+            const std::string base = file.substr(0, file.size() - 7);
+            auto &meta = entries[base];
+            meta.key = base;
+            meta.has_header = true;
+            return 0;
+        }
+        struct stat st {};
+        if(stat(("cache/" + file).c_str(), &st) == 0 && S_ISREG(st.st_mode))
+        {
+            auto &meta = entries[file];
+            meta.key = file;
+            meta.has_body = true;
+            meta.mtime = st.st_mtime;
+        }
+        return 0;
+    });
+
+    const std::time_t now = std::time(nullptr);
+    const long max_ttl = std::max({global.cacheSubscription, global.cacheConfig, global.cacheRuleset, 0});
+    const long effective_max_age = configured_max_age > 0 ? std::max<long>(configured_max_age, max_ttl) : 0;
+
+    std::vector<CacheEntryMeta> survivors;
+    survivors.reserve(entries.size());
+    for(const auto &kv : entries)
+    {
+        const CacheEntryMeta &meta = kv.second;
+        if(!meta.has_body)
+        {
+            std::remove(("cache/" + meta.key + "_header").c_str());
+            continue;
+        }
+        if(meta.key == keep_key)
+            continue;
+        if(effective_max_age > 0 && difftime(now, meta.mtime) > static_cast<double>(effective_max_age))
+        {
+            removeCachePair(meta.key);
+            continue;
+        }
+        survivors.push_back(meta);
+    }
+
+    auto keep_it = entries.find(keep_key);
+    const size_t protected_count = (keep_it != entries.end() && keep_it->second.has_body) ? 1 : 0;
+    if(max_entries > 0 && survivors.size() + protected_count > max_entries)
+    {
+        const size_t allowed_survivors = max_entries > protected_count ? (max_entries - protected_count) : 0;
+        const size_t excess = survivors.size() - allowed_survivors;
+        std::sort(survivors.begin(), survivors.end(), [](const CacheEntryMeta &a, const CacheEntryMeta &b) {
+            return a.mtime < b.mtime;
+        });
+        for(size_t i = 0; i < excess; ++i)
+            removeCachePair(survivors[i].key);
+    }
+}
+
+void maybePruneCacheLocked(const std::string &keep_key)
+{
+    const size_t max_entries = global.cacheMaxEntries;
+    if(max_entries == 0 && global.cacheMaxAge <= 0)
+        return;
+
+    const uint64_t writes = gCacheWrites.fetch_add(1, std::memory_order_relaxed) + 1;
+    const size_t stride = (max_entries > 0 && max_entries <= 32) ? 1 : 64;
+    const std::time_t now = std::time(nullptr);
+    const std::time_t prev_prune = gLastPruneTime.load(std::memory_order_relaxed);
+    if(writes % stride == 0 || (writes >= 16 && (now - prev_prune) >= 300))
+    {
+        gLastPruneTime.store(now, std::memory_order_relaxed);
+        pruneCacheLocked(keep_key);
+    }
 }
 
 } // namespace
@@ -458,6 +561,7 @@ std::string webGet(const std::string &url, const std::string &proxy, unsigned in
             fileWrite(path, content, true);
             if(response_headers)
                 fileWrite(path_header, *response_headers, true);
+            maybePruneCacheLocked(url_md5);
             finishLeader(return_code, content, response_headers ? *response_headers : std::string());
         }
         else

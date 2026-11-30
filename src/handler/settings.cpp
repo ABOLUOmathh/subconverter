@@ -555,6 +555,8 @@ void readYAMLConf(YAML::Node &node)
                 node["advanced"]["cache_config"] >> global.cacheConfig;
                 node["advanced"]["cache_ruleset"] >> global.cacheRuleset;
                 node["advanced"]["serve_cache_on_fetch_fail"] >> global.serveCacheOnFetchFail;
+                node["advanced"]["cache_max_entries"] >> global.cacheMaxEntries;
+                node["advanced"]["cache_max_age"] >> global.cacheMaxAge;
             }
             else
                 global.cacheSubscription = global.cacheConfig = global.cacheRuleset = 0; //disable cache
@@ -743,6 +745,9 @@ void readTOMLConf(toml::value &root)
                   "cache_subscription", cache_subscription,
                   "cache_config", cache_config,
                   "cache_ruleset", cache_ruleset,
+                  "serve_cache_on_fetch_fail", global.serveCacheOnFetchFail,
+                  "cache_max_entries", global.cacheMaxEntries,
+                  "cache_max_age", global.cacheMaxAge,
                   "script_clean_context", global.scriptCleanContext,
                   "async_fetch_ruleset", global.asyncFetchRuleset,
                   "skip_failed_links", global.skipFailedLinks
@@ -1073,6 +1078,8 @@ void readConf()
             ini.get_int_if_exist("cache_config", global.cacheConfig);
             ini.get_int_if_exist("cache_ruleset", global.cacheRuleset);
             ini.get_bool_if_exist("serve_cache_on_fetch_fail", global.serveCacheOnFetchFail);
+            ini.get_number_if_exist("cache_max_entries", global.cacheMaxEntries);
+            ini.get_int_if_exist("cache_max_age", global.cacheMaxAge);
         }
         else
         {

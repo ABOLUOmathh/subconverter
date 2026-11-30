@@ -23,6 +23,7 @@
 #include "utils/rapidjson_extra.h"
 #include "utils/regexp.h"
 #include "utils/stl_extra.h"
+#include "utils/system.h"
 #include "utils/urlencode.h"
 #include "utils/yamlcpp_extra.h"
 #include "external_rules.h"
@@ -2729,12 +2730,15 @@ std::string proxyToSSD(std::vector<Proxy> &nodes, std::string &group, std::strin
         writer.Double(tot);
         if(!expiry.empty())
         {
-            const time_t rawtime = to_int(expiry);
+            const time_t rawtime = to_number<time_t>(expiry, 0);
             char buffer[30];
-            struct tm *dt = localtime(&rawtime);
-            strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M", dt);
-            writer.Key("expiry");
-            writer.String(buffer);
+            std::tm dt {};
+            if(rawtime != 0 && safeLocaltime(rawtime, dt))
+            {
+                strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M", &dt);
+                writer.Key("expiry");
+                writer.String(buffer);
+            }
         }
     }
     writer.Key("servers");

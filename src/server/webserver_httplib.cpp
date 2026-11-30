@@ -96,6 +96,9 @@ static std::string dump(const httplib::Headers &headers)
 int WebServer::start_web_server_multi(listener_args *args)
 {
     httplib::Server server;
+    server.set_read_timeout(15, 0);
+    server.set_write_timeout(15, 0);
+    server.set_payload_max_length(8 * 1024 * 1024);
     for (auto &x : responses)
     {
         switch (hash_(x.method))
@@ -156,7 +159,7 @@ int WebServer::start_web_server_multi(listener_args *args)
         res.set_header("Server", "subconverter/" VERSION " cURL/" LIBCURL_VERSION);
         if (require_auth)
         {
-            static std::string auth_token = "Basic " + base64Encode(auth_user + ":" + auth_password);
+            const std::string auth_token = "Basic " + base64Encode(auth_user + ":" + auth_password);
             auto auth = req.get_header_value("Authorization");
             if (auth != auth_token)
             {
@@ -204,7 +207,7 @@ int WebServer::start_web_server_multi(listener_args *args)
         }
         catch (const std::exception &ex)
         {
-            std::string return_data = "Internal server error while processing request '" + req.target + "'!\n";
+            std::string return_data = "Internal server error while processing request '" + sanitizeLogLine(req.target) + "'!\n";
             return_data += "\n  exception: ";
             return_data += type(ex);
             return_data += "\n  what(): ";
