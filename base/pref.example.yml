@@ -130,6 +130,14 @@ aliases:
   - {uri: /ssr, target: "/sub?target=ssr"}
   - {uri: /v2ray, target: "/sub?target=v2ray"}
   - {uri: /trojan, target: "/sub?target=trojan"}
+  - {uri: /vless, target: "/sub?target=vless"}
+  - {uri: /hy2, target: "/sub?target=hy2"}
+  - {uri: /tuic, target: "/sub?target=tuic"}
+  - {uri: /anytls, target: "/sub?target=anytls"}
+  - {uri: /mieru, target: "/sub?target=mieru"}
+  - {uri: /ssh, target: "/sub?target=ssh"}
+  - {uri: /naive, target: "/sub?target=naive"}
+  - {uri: /mixed, target: "/sub?target=mixed"}
 
 tasks:
 #  - name: tick

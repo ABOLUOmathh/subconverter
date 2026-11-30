@@ -181,6 +181,114 @@ CLASH_FIXTURE_YAML = """proxies:
     request-timeout: 8000
 """
 
+PART2_CLASH_YAML = """proxies:
+  - name: "Part2 Mieru"
+    type: mieru
+    server: 198.51.100.30
+    port: 2010
+    port-range: 2010-2020
+    transport: TCP
+    username: mieruuser
+    password: "123456"
+    multiplexing: MULTIPLEXING_LOW
+    handshake-mode: HANDSHAKE_STANDARD
+    traffic-pattern: WEB_BROWSING
+    udp: true
+  - name: "Part2 SSH"
+    type: ssh
+    server: 198.51.100.31
+    port: 2222
+    username: sshuser
+    password: "ssh#pass"
+    client-version: SSH-2.0-OpenSSH_9.6
+    server-fingerprint: SHA256:testfp
+  - name: "Part2 Naive"
+    type: naive
+    server: 198.51.100.32
+    port: 443
+    username: naiveuser
+    password: "naive#pass"
+    sni: naive.example.com
+    quic: true
+    quic-congestion-control: bbr
+    insecure-concurrency: 2
+    udp-over-tcp: true
+    udp-over-tcp-version: 2
+    udp: true
+    extra-headers:
+      X-Test: naive
+  - name: "Part2 AnyTLS"
+    type: anytls
+    server: 198.51.100.33
+    port: 443
+    password: "anytls#pass"
+    sni: any2.example.com
+    alpn: [h2, http/1.1]
+    idle-session-check-interval: 30
+    idle-session-timeout: 60
+    min-idle-session: 2
+    udp: true
+  - name: "Part2 VLESS XHTTP"
+    type: vless
+    server: 198.51.100.34
+    port: 443
+    uuid: 55555555-5555-5555-5555-555555555555
+    network: xhttp
+    tls: true
+    servername: xhttp.example.com
+    alpn: [h2]
+    xhttp-opts:
+      path: /xhttp
+      mode: packet-up
+      headers:
+        Host: xhttp.example.com
+  - name: "Part2 VLESS WS"
+    type: vless
+    server: 198.51.100.35
+    port: 443
+    uuid: 66666666-6666-6666-6666-666666666666
+    network: ws
+    tls: true
+    servername: ws.example.com
+    alpn: [http/1.1]
+    ws-opts:
+      path: /ws
+      headers:
+        Host: ws.example.com
+  - name: "Part2 Snell5"
+    type: snell
+    server: 198.51.100.36
+    port: 6160
+    psk: snellpsk
+    version: 5
+    obfs-opts:
+      mode: http
+      host: snell.example.com
+  - name: "Part2 Hy2"
+    type: hysteria2
+    server: 198.51.100.37
+    port: 443
+    ports: 10000-10020
+    hop-interval: 25
+    password: hy2password
+    obfs: salamander
+    obfs-password: salapass
+    down: 200 Mbps
+    sni: hy2b.example.com
+    alpn: [h3]
+    udp: true
+  - name: "Part2 TUIC"
+    type: tuic
+    server: 198.51.100.38
+    port: 443
+    uuid: 77777777-7777-7777-7777-777777777777
+    password: tuicpassword
+    sni: tuic2.example.com
+    alpn: [h3]
+    congestion-controller: bbr
+    udp-relay-mode: native
+"""
+
 URI_FIXTURE_LINES = [
     "ss://" + base64.urlsafe_b64encode(b"aes-256-gcm:sspass").decode().rstrip("=") + "@[2001:db8::1]:8388#HK%20SS%20v6",
     "trojan://p%40ss%23word@[2001:db8::2]:443?sni=tj.example.com&alpn=h2,http/1.1#JP%20Trojan%20v6",
@@ -234,6 +342,12 @@ def make_handler(state):
                 body = state.rt_payload.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(body)
+            elif path == "/sub-part2":
+                body = PART2_CLASH_YAML.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/yaml; charset=utf-8")
                 self.end_headers()
                 self.wfile.write(body)
             elif path == "/sub-slow":
@@ -369,6 +483,10 @@ def main():
                 f"template_path=templates\n"
                 f"singbox.allow_lan=true\n"
                 f"singbox.mixed_port=2080\n"
+                f"[aliases]\n"
+                f"/mieru=/sub?target=mieru\n"
+                f"/ssh=/sub?target=ssh\n"
+                f"/naive=/sub?target=naive\n"
                 f"[server]\n"
                 f"listen=127.0.0.1\n"
                 f"port={sc_port}\n"
@@ -605,6 +723,101 @@ def main():
             ]
             c_results = [f.result() for f in futs]
         assert_true(all(r[0] == 200 for r in c_results), f"concurrent multi-request failure: {[r[0] for r in c_results]}")
+
+        # 9e. Part 2 protocols (Mieru/SSH/Naive), AnyTLS session options, VLESS xhttp mode, Surge/Loon/QuanX compat
+        p2_src = urllib.parse.quote(f"http://127.0.0.1:{mock_port}/sub-part2", safe="")
+        st, _, p2_clash_body = http_get(f"{base_url}/sub?target=clash&new_name=true&url={p2_src}")
+        assert_true(st == 200, f"part2 clash failed: {st} {p2_clash_body}")
+        p2_clash = yaml.safe_load(p2_clash_body)
+        p2_by_name = {p["name"]: p for p in p2_clash["proxies"]}
+        assert_true("Part2 Mieru" in p2_by_name and p2_by_name["Part2 Mieru"]["port-range"] == "2010-2020", "Clash Mieru missing")
+        assert_true(p2_by_name["Part2 Mieru"]["multiplexing"] == "MULTIPLEXING_LOW" and p2_by_name["Part2 Mieru"]["handshake-mode"] == "HANDSHAKE_STANDARD", "Clash Mieru opts missing")
+        assert_true("Part2 SSH" in p2_by_name and p2_by_name["Part2 SSH"]["client-version"] == "SSH-2.0-OpenSSH_9.6", "Clash SSH missing")
+        assert_true("Part2 Naive" not in p2_by_name, "Clash must skip Naive cleanly")
+        assert_true(p2_by_name["Part2 AnyTLS"]["idle-session-check-interval"] == 30 and p2_by_name["Part2 AnyTLS"]["min-idle-session"] == 2, "Clash AnyTLS session opts missing")
+        assert_true(p2_by_name["Part2 VLESS XHTTP"]["xhttp-opts"]["mode"] == "packet-up", "Clash VLESS xhttp mode missing")
+
+        st, _, p2_sb_body = http_get(f"{base_url}/sub?target=singbox&url={p2_src}")
+        assert_true(st == 200, f"part2 singbox failed: {st} {p2_sb_body}")
+        p2_sb = json.loads(p2_sb_body)
+        p2_obs = {o.get("tag"): o for o in p2_sb["outbounds"]}
+        assert_true("Part2 Mieru" not in p2_obs and "Part2 Snell5" not in p2_obs, "sing-box must skip Mieru and Snell")
+        assert_true(p2_obs["Part2 SSH"]["type"] == "ssh" and p2_obs["Part2 SSH"]["user"] == "sshuser", "sing-box SSH invalid")
+        assert_true(p2_obs["Part2 Naive"]["type"] == "naive" and p2_obs["Part2 Naive"]["quic"] is True and "insecure" not in p2_obs["Part2 Naive"].get("tls", {}), "sing-box Naive invalid")
+        assert_true(p2_obs["Part2 Naive"]["extra_headers"]["X-Test"] == "naive" and p2_obs["Part2 Naive"]["insecure_concurrency"] == 2, "sing-box Naive extras invalid")
+        assert_true(p2_obs["Part2 AnyTLS"]["idle_session_check_interval"] == "30s" and p2_obs["Part2 AnyTLS"]["idle_session_timeout"] == "1m", "sing-box AnyTLS session intervals invalid")
+        has_naive_sb = False
+        if sing_box_path:
+            ver_sb = subprocess.run([sing_box_path, "version"], capture_output=True, text=True)
+            has_naive_sb = "with_naive_outbound" in (ver_sb.stdout + ver_sb.stderr)
+            p2_sb_path = os.path.join(tmpdir, "sb_part2.json")
+            if has_naive_sb:
+                with open(p2_sb_path, "w", encoding="utf-8") as cf:
+                    cf.write(p2_sb_body)
+            else:
+                st_ex_sb, _, p2_sb_no_naive = http_get(f"{base_url}/sub?target=singbox&exclude=Naive&url={p2_src}")
+                assert_true(st_ex_sb == 200, f"part2 singbox exclude Naive failed: {st_ex_sb}")
+                with open(p2_sb_path, "w", encoding="utf-8") as cf:
+                    cf.write(p2_sb_no_naive)
+            chk_p2 = subprocess.run([sing_box_path, "check", "-c", p2_sb_path], capture_output=True, text=True)
+            assert_true(chk_p2.returncode == 0, f"Part2 sing-box check failed: {chk_p2.stderr}\n{chk_p2.stdout}")
+
+        st, _, p2_ex_body = http_get(f"{base_url}/sub?target=singbox&explain=true&url={p2_src}")
+        assert_true(st == 200, f"part2 explain failed: {st}")
+        p2_ex = json.loads(p2_ex_body)
+        assert_true(p2_ex["nodes"]["total"] == 9 and p2_ex["nodes"]["generated"] == 6 and p2_ex["nodes"]["skipped"] == 3, f"Part2 explain counts mismatch: {p2_ex['nodes']}")
+        assert_true(set(p2_ex["nodes"]["skipped_protocols"]) == {"Mieru", "Snell", "VLESS"}, f"Part2 skipped mismatch: {p2_ex['nodes']['skipped_protocols']}")
+
+        # Surge/Loon/QuanX compatibility assertions + snippet round-trips
+        st, _, surge_body = http_get(f"{base_url}/sub?target=surge&ver=4&list=true&url={p2_src}")
+        assert_true(st == 200 and " = hysteria2, " in surge_body and " = hysteria, " not in surge_body, f"Surge must emit hysteria2 tag: {surge_body}")
+        assert_true('port-hopping="10000-10020"' in surge_body and "tuic-v5," in surge_body and "xhttp=true" in surge_body and "xhttp-mode=packet-up" in surge_body and " = ssh, " in surge_body, f"Surge protocol fields missing: {surge_body}")
+
+        st, _, loon_body = http_get(f"{base_url}/sub?target=loon&list=true&url={p2_src}")
+        assert_true(st == 200 and ' = snell,' in loon_body and ',version=5,' in loon_body and ' = mieru,' in loon_body and 'transport=xhttp' in loon_body and 'xhttp-mode=packet-up' in loon_body, f"Loon protocols missing: {loon_body}")
+        assert_true('server-ports="10000-10020"' in loon_body and 'idle-session-timeout=60' in loon_body and 'tls-name=any2.example.com' in loon_body, f"Loon hy2/anytls options missing: {loon_body}")
+
+        st, _, qx_body = http_get(f"{base_url}/sub?target=quanx&list=true&url={p2_src}")
+        assert_true(st == 200 and "vless = " in qx_body and "hysteria2 = " in qx_body and "mieru = " in qx_body and "anytls = " in qx_body and "over-tls=true" in qx_body, f"QuanX protocols missing: {qx_body}")
+
+        # Single targets (/mieru, /ssh, /naive) + mixed URI round-trip back to clash & sing-box
+        for single_tgt, expected_prefix in (("mieru", "mierus://"), ("ssh", "ssh://"), ("naive", "naive+quic://")):
+            st_t, _, bd_t = http_get(f"{base_url}/sub?target={single_tgt}&list=true&url={p2_src}")
+            assert_true(st_t == 200 and expected_prefix in bd_t, f"target={single_tgt} failed: {st_t} {bd_t}")
+            st_s, _, bd_s = http_get(f"{base_url}/{single_tgt}?list=true&url={p2_src}")
+            assert_true(st_s == 200 and expected_prefix in bd_s, f"alias /{single_tgt} failed: {st_s} {bd_s}")
+        st_m2, _, p2_mixed_b64 = http_get(f"{base_url}/sub?target=mixed&url={p2_src}")
+        assert_true(st_m2 == 200, "part2 mixed failed")
+        state.rt_payload = p2_mixed_b64
+        rt2_src = urllib.parse.quote(f"http://127.0.0.1:{mock_port}/rt-uris", safe="")
+        st_rt2_c, _, rt2_clash_body = http_get(f"{base_url}/sub?target=clash&new_name=true&url={rt2_src}")
+        assert_true(st_rt2_c == 200, f"part2 uri roundtrip clash failed: {st_rt2_c} {rt2_clash_body}")
+        rt2_clash = yaml.safe_load(rt2_clash_body)
+        rt2_names = {p["name"] for p in rt2_clash["proxies"]}
+        assert_true("Part2 Mieru" in rt2_names and "Part2 SSH" in rt2_names and "Part2 VLESS XHTTP" in rt2_names, f"part2 URI roundtrip names missing: {rt2_names}")
+        st_rt2_sb, _, rt2_sb_body = http_get(f"{base_url}/sub?target=singbox&url={rt2_src}")
+        assert_true(st_rt2_sb == 200, "part2 uri roundtrip singbox failed")
+        rt2_sb = json.loads(rt2_sb_body)
+        rt2_obs = {o.get("tag"): o for o in rt2_sb["outbounds"]}
+        assert_true("Part2 Naive" in rt2_obs and rt2_obs["Part2 Naive"].get("quic") is True and "Part2 SSH" in rt2_obs, "part2 URI roundtrip missing Naive/SSH")
+        if sing_box_path:
+            rt2_sb_path = os.path.join(tmpdir, "sb_part2_roundtrip.json")
+            if has_naive_sb:
+                with open(rt2_sb_path, "w", encoding="utf-8") as cf:
+                    cf.write(rt2_sb_body)
+            else:
+                st_rt2_ex, _, rt2_sb_no_naive = http_get(f"{base_url}/sub?target=singbox&exclude=Naive&url={rt2_src}")
+                assert_true(st_rt2_ex == 200, f"part2 roundtrip singbox exclude Naive failed: {st_rt2_ex}")
+                with open(rt2_sb_path, "w", encoding="utf-8") as cf:
+                    cf.write(rt2_sb_no_naive)
+            chk_rt2 = subprocess.run([sing_box_path, "check", "-c", rt2_sb_path], capture_output=True, text=True)
+            assert_true(chk_rt2.returncode == 0, f"Part2 URI roundtrip sing-box check failed: {chk_rt2.stderr}\n{chk_rt2.stdout}")
+
+        # Snippet round-trips (Surge/Loon/QX -> Clash)
+        for label, payload in (("surge", surge_body), ("loon", loon_body), ("quanx", qx_body)):
+            state.rt_payload = payload
+            st_sn, _, sn_clash = http_get(f"{base_url}/sub?target=clash&new_name=true&url={rt2_src}")
+            assert_true(st_sn == 200 and len(yaml.safe_load(sn_clash)["proxies"]) >= 3, f"{label} snippet roundtrip failed: {st_sn} {sn_clash}")
 
         # 10. Log redaction verification
         stop_subconverter()

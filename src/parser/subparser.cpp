@@ -84,6 +84,47 @@ bool parseUserInfoHostPort(const std::string &uri, std::string &userinfo, std::s
     return splitHostPort(uri.substr(at + 1), host, port);
 }
 
+std::string unquoteValue(std::string s)
+{
+    s = trim(s);
+    if(s.size() >= 2 && s.front() == '"' && s.back() == '"')
+        return s.substr(1, s.size() - 2);
+    return s;
+}
+
+bool parseKV(const std::string &token, std::string &key, std::string &val)
+{
+    size_t eq = token.find('=');
+    if(eq == std::string::npos)
+        return false;
+    key = trim(token.substr(0, eq));
+    val = unquoteValue(token.substr(eq + 1));
+    return !key.empty();
+}
+
+std::string getFirstUrlArg(const std::string &query, std::initializer_list<const char *> keys)
+{
+    for(const char *k : keys)
+    {
+        std::string val = urlDecode(getUrlArg(query, k));
+        if(!val.empty())
+            return val;
+    }
+    return "";
+}
+
+std::string extractFirstPort(const std::string &port_or_range)
+{
+    std::string trimmed = trim(port_or_range);
+    if(trimmed.empty())
+        return "";
+    size_t sep = trimmed.find_first_of("-:,");
+    std::string first = (sep == std::string::npos) ? trimmed : trim(trimmed.substr(0, sep));
+    if(first.empty() || !std::all_of(first.begin(), first.end(), [](unsigned char ch) { return std::isdigit(ch); }))
+        return "";
+    return first;
+}
+
 } // namespace
 
 using namespace rapidjson;
@@ -321,12 +362,18 @@ void anyTLSConstruct(
     tribool udp,
     tribool tfo,
     tribool scv,
-    const std::string &underlying_proxy
+    const std::string &underlying_proxy,
+    uint32_t idle_session_check_interval = 0,
+    uint32_t idle_session_timeout = 0,
+    uint32_t min_idle_session = 0
 ) {
     commonConstruct(node, ProxyType::AnyTLS, group, remarks, server, port, udp, tfo, scv, tribool(), underlying_proxy);
     node.TLSSecure = true;
     node.Password = password;
     node.SNI = sni;
+    node.IdleSessionCheckInterval = idle_session_check_interval;
+    node.IdleSessionTimeout = idle_session_timeout;
+    node.MinIdleSession = min_idle_session;
 }
 
 void tuicConstruct(
@@ -364,6 +411,98 @@ void tuicConstruct(
     node.ReduceRtt = reduce_rtt;
     node.DisableSni = disable_sni;
     node.RequestTimeout = request_timeout;
+}
+
+void mieruConstruct(
+    Proxy &node,
+    const std::string &group,
+    const std::string &remarks,
+    const std::string &server,
+    const std::string &port,
+    const std::string &ports,
+    const std::string &username,
+    const std::string &password,
+    const std::string &transport,
+    const std::string &multiplexing,
+    const std::string &handshake_mode,
+    const std::string &traffic_pattern,
+    tribool udp,
+    const std::string &underlying_proxy
+) {
+    std::string effective_port = port;
+    if(effective_port.empty() || effective_port == "0")
+        effective_port = extractFirstPort(ports);
+    commonConstruct(node, ProxyType::Mieru, group, remarks, server, effective_port, udp, tribool(), tribool(), tribool(), underlying_proxy);
+    node.Ports = ports;
+    node.Username = username;
+    node.Password = password;
+    node.TransferProtocol = transport.empty() ? "TCP" : toUpper(transport);
+    node.Multiplexing = multiplexing;
+    node.HandshakeMode = handshake_mode;
+    node.TrafficPattern = traffic_pattern;
+}
+
+void sshConstruct(
+    Proxy &node,
+    const std::string &group,
+    const std::string &remarks,
+    const std::string &server,
+    const std::string &port,
+    const std::string &username,
+    const std::string &password,
+    const std::string &private_key,
+    const std::string &private_key_passphrase,
+    const StringArray &host_key,
+    const StringArray &host_key_algorithms,
+    const std::string &client_version,
+    const std::string &server_fingerprint,
+    const std::string &underlying_proxy
+) {
+    commonConstruct(node, ProxyType::SSH, group, remarks, server, port.empty() ? "22" : port, tribool(), tribool(), tribool(), tribool(), underlying_proxy);
+    node.Username = username;
+    node.Password = password;
+    node.PrivateKey = private_key;
+    node.PrivateKeyPassphrase = private_key_passphrase;
+    node.HostKey = host_key;
+    node.HostKeyAlgorithms = host_key_algorithms;
+    node.ClientVersion = client_version;
+    node.ServerFingerprint = server_fingerprint;
+}
+
+void naiveConstruct(
+    Proxy &node,
+    const std::string &group,
+    const std::string &remarks,
+    const std::string &server,
+    const std::string &port,
+    const std::string &username,
+    const std::string &password,
+    const std::string &sni,
+    const std::string &fingerprint,
+    const StringArray &alpn,
+    tribool quic,
+    const std::string &congestion_control,
+    uint32_t insecure_concurrency,
+    tribool uot,
+    uint32_t uot_version,
+    tribool udp,
+    tribool tfo,
+    tribool scv,
+    const std::string &underlying_proxy
+) {
+    commonConstruct(node, ProxyType::Naive, group, remarks, server, port.empty() ? "443" : port, udp, tfo, scv, tribool(), underlying_proxy);
+    node.TLSSecure = true;
+    node.Username = username;
+    node.Password = password;
+    node.SNI = sni;
+    node.ServerName = sni;
+    node.Fingerprint = fingerprint;
+    node.Alpn = alpn;
+    node.QUIC = quic;
+    node.CongestionControl = congestion_control;
+    node.InsecureConcurrency = insecure_concurrency;
+    node.UDPOverTCP = uot;
+    node.UDPOverTCPVersion = uot_version;
 }
 
 void explodeVmess(std::string vmess, Proxy &node)
@@ -1203,7 +1342,7 @@ void explodeTrojan(std::string trojan, Proxy &node)
 
 void explodeVless(std::string vless, Proxy &node)
 {
-    std::string server, port, uuid, addition, group, remark, flow, security, sni, host, pbk, sid, spx, net, path, fp, encryption, e_val, h_val, udp_val, alpn, packet_encoding;
+    std::string server, port, uuid, addition, group, remark, flow, security, sni, host, pbk, sid, spx, net, path, xhttp_mode, fp, encryption, e_val, h_val, udp_val, alpn, packet_encoding;
     tribool scv;
     vless.erase(0, 8);
     string_size pos = vless.rfind('#');
@@ -1265,6 +1404,7 @@ void explodeVless(std::string vless, Proxy &node)
     path = urlDecode(getUrlArg(addition, "path"));
     if(path.empty() && net == "grpc")
         path = urlDecode(getUrlArg(addition, "serviceName"));
+    xhttp_mode = urlDecode(getUrlArg(addition, "mode"));
     e_val = urlDecode(getUrlArg(addition, "e"));
     h_val = urlDecode(getUrlArg(addition, "h"));
     group = urlDecode(getUrlArg(addition, "group"));
@@ -1289,6 +1429,7 @@ void explodeVless(std::string vless, Proxy &node)
         node.Alpn = split(alpn, ",");
     node.TransferProtocol = net.empty() ? "tcp" : net;
     node.Path = path;
+    node.XhttpMode = xhttp_mode;
     if(!e_val.empty())
         node.E = (e_val == "1" || e_val == "true");
     scv = getUrlArg(addition, "allowInsecure");
@@ -1649,6 +1790,15 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes)
                 out = split(alpn_str, ",");
         }
     };
+    auto parseDurationSec = [](const Node &n) -> uint32_t {
+        if(!n.IsDefined() || n.IsNull())
+            return 0;
+        std::string s = trim(safe_as<std::string>(n));
+        if(!s.empty() && (s.back() == 's' || s.back() == 'S'))
+            s.pop_back();
+        int val = to_int(s, 0);
+        return val > 0 ? static_cast<uint32_t>(val) : 0;
+    };
     for(uint32_t i = 0; i < yamlnode[section].size(); i++)
     {
         std::string proxytype, ps, server, port, cipher, group, password, underlying_proxy; //common
@@ -1659,7 +1809,7 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes)
         std::string ip, ipv6, private_key, public_key, mtu; //wireguard
         std::string ports, obfs_protocol, up, up_speed, down, down_speed, auth, auth_str, fingerprint, ca, ca_str, recv_window_conn, recv_window, disable_mtu_discovery, hop_interval, alpn; //hysteria
         std::string obfs_password, cwnd; //hysteria2
-        std::string flow, pbk, sid, spx, packet_encoding, padding_len, fake_net, e_val, h_val; // custom protocols
+        std::string flow, pbk, sid, spx, packet_encoding, padding_len, fake_net, e_val, h_val, xhttp_mode; // custom protocols
         string_array dns_server;
         tribool udp, tfo, scv;
         Proxy node;
@@ -1669,7 +1819,7 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes)
         singleproxy["server"] >>= server;
         singleproxy["port"] >>= port;
         singleproxy["underlying-proxy"] >>= underlying_proxy;
-        if(port.empty() || port == "0")
+        if((port.empty() || port == "0") && !(proxytype == "mieru" && singleproxy["port-range"].IsDefined()))
             continue;
         udp = safe_as<std::string>(singleproxy["udp"]);
         tfo = safe_as<std::string>(singleproxy["fast-open"]);
@@ -2019,7 +2169,10 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes)
             if(fingerprint.empty())
                 singleproxy["fingerprint"] >>= fingerprint;
 
-            anyTLSConstruct(node, group, ps, server, port, password, sni, udp, tfo, scv, underlying_proxy);
+            anyTLSConstruct(node, group, ps, server, port, password, sni, udp, tfo, scv, underlying_proxy,
+                            parseDurationSec(singleproxy["idle-session-check-interval"]),
+                            parseDurationSec(singleproxy["idle-session-timeout"]),
+                            to_int(safe_as<std::string>(singleproxy["min-idle-session"]), 0));
             node.Fingerprint = fingerprint;
             parseAlpnList(singleproxy["alpn"], node.Alpn);
             break;
@@ -2140,6 +2293,7 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes)
                     singleproxy["xhttp-opts"]["headers"]["Host"] >>= host;
                     if(host.empty())
                         singleproxy["xhttp-opts"]["headers"]["host"] >>= host;
+                    singleproxy["xhttp-opts"]["mode"] >>= xhttp_mode;
                 }
                 else if(singleproxy["splithttp-opts"].IsDefined())
                 {
@@ -2147,6 +2301,7 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes)
                     singleproxy["splithttp-opts"]["headers"]["Host"] >>= host;
                     if(host.empty())
                         singleproxy["splithttp-opts"]["headers"]["host"] >>= host;
+                    singleproxy["splithttp-opts"]["mode"] >>= xhttp_mode;
                 }
                 break;
             case "httpupgrade"_hash:
@@ -2177,6 +2332,7 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes)
             node.RealitySpiderX = spx;
             node.PacketEncoding = packet_encoding;
             node.Fingerprint = fingerprint;
+            node.XhttpMode = xhttp_mode;
             if(singleproxy["alpn"].IsDefined())
             {
                 node.Alpn.clear();
@@ -2282,6 +2438,87 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes)
                 node.E = (e_val == "1" || e_val == "true");
             node.H = h_val;
             break;
+        case "mieru"_hash:
+        {
+            std::string transport, multiplexing, handshake_mode, traffic_pattern;
+            group = MIERU_DEFAULT_GROUP;
+            singleproxy["port-range"] >>= ports;
+            singleproxy["username"] >>= user;
+            singleproxy["password"] >>= password;
+            singleproxy["transport"] >>= transport;
+            if(transport.empty())
+                singleproxy["protocol"] >>= transport;
+            singleproxy["multiplexing"] >>= multiplexing;
+            singleproxy["handshake-mode"] >>= handshake_mode;
+            singleproxy["traffic-pattern"] >>= traffic_pattern;
+            mieruConstruct(node, group, ps, server, port, ports, user, password, transport, multiplexing, handshake_mode, traffic_pattern, udp, underlying_proxy);
+            break;
+        }
+        case "ssh"_hash:
+        {
+            std::string priv_passphrase, client_version, server_fp;
+            StringArray host_key, host_key_algorithms;
+            group = SSH_DEFAULT_GROUP;
+            singleproxy["username"] >>= user;
+            if(user.empty())
+                singleproxy["user"] >>= user;
+            singleproxy["password"] >>= password;
+            singleproxy["private-key"] >>= private_key;
+            if(private_key.empty())
+                singleproxy["private_key"] >>= private_key;
+            singleproxy["private-key-passphrase"] >>= priv_passphrase;
+            parseAlpnList(singleproxy["host-key"], host_key);
+            parseAlpnList(singleproxy["host-key-algorithms"], host_key_algorithms);
+            singleproxy["client-version"] >>= client_version;
+            singleproxy["server-fingerprint"] >>= server_fp;
+            sshConstruct(node, group, ps, server, port, user, password, private_key, priv_passphrase, host_key, host_key_algorithms, client_version, server_fp, underlying_proxy);
+            break;
+        }
+        case "naive"_hash:
+        {
+            std::string cc;
+            StringArray alpn_list;
+            tribool quic, uot;
+            uint32_t insecure_concurrency = 0, uot_version = 0;
+            group = NAIVE_DEFAULT_GROUP;
+            singleproxy["username"] >>= user;
+            if(user.empty())
+                singleproxy["user"] >>= user;
+            singleproxy["password"] >>= password;
+            singleproxy["sni"] >>= sni;
+            if(sni.empty())
+                singleproxy["servername"] >>= sni;
+            singleproxy["client-fingerprint"] >>= fingerprint;
+            if(fingerprint.empty())
+                singleproxy["fingerprint"] >>= fingerprint;
+            parseAlpnList(singleproxy["alpn"], alpn_list);
+            if(singleproxy["quic"].IsDefined())
+                quic = (safe_as<std::string>(singleproxy["quic"]) == "true");
+            singleproxy["quic-congestion-control"] >>= cc;
+            insecure_concurrency = to_int(safe_as<std::string>(singleproxy["insecure-concurrency"]), 0);
+            if(singleproxy["udp-over-tcp"].IsMap())
+            {
+                uot = (safe_as<std::string>(singleproxy["udp-over-tcp"]["enabled"]) == "true");
+                uot_version = to_int(safe_as<std::string>(singleproxy["udp-over-tcp"]["version"]), 0);
+            }
+            else if(singleproxy["udp-over-tcp"].IsDefined())
+            {
+                uot = (safe_as<std::string>(singleproxy["udp-over-tcp"]) == "true");
+            }
+            else if(singleproxy["uot"].IsDefined())
+            {
+                uot = (safe_as<std::string>(singleproxy["uot"]) == "true");
+            }
+            if(!uot_version && singleproxy["udp-over-tcp-version"].IsDefined())
+                uot_version = to_int(safe_as<std::string>(singleproxy["udp-over-tcp-version"]), 0);
+            naiveConstruct(node, group, ps, server, port, user, password, sni, fingerprint, alpn_list, quic, cc, insecure_concurrency, uot, uot_version, udp, tfo, scv, underlying_proxy);
+            if(singleproxy["extra-headers"].IsMap())
+            {
+                for(const auto &kv : singleproxy["extra-headers"])
+                    node.ExtraHeaders[safe_as<std::string>(kv.first)] = safe_as<std::string>(kv.second);
+            }
+            break;
+        }
         default:
             continue;
         }
@@ -2593,14 +2830,219 @@ void explodeAnyTLS(std::string anytls, Proxy &node) {
     scv = getUrlArg(addition, "insecure");
     if (scv.is_undef())
         scv = getUrlArg(addition, "allowInsecure");
+    std::string idle_check_str = getFirstUrlArg(addition, {"idle_session_check_interval", "idle-session-check-interval"});
+    std::string idle_timeout_str = getFirstUrlArg(addition, {"idle_session_timeout", "idle-session-timeout"});
+    std::string min_idle_str = getFirstUrlArg(addition, {"min_idle_session", "min-idle-session"});
+    auto parseSec = [](std::string v) -> uint32_t {
+        if (!v.empty() && (v.back() == 's' || v.back() == 'S'))
+            v.pop_back();
+        int n = to_int(v, 0);
+        return n > 0 ? static_cast<uint32_t>(n) : 0;
+    };
     if (remarks.empty())
         remarks = add + ":" + port;
-    anyTLSConstruct(node, ANYTLS_DEFAULT_GROUP, remarks, add, port, password, sni, udp, tribool(), scv, "");
+    anyTLSConstruct(node, ANYTLS_DEFAULT_GROUP, remarks, add, port, password, sni, udp, tribool(), scv, "",
+                    parseSec(idle_check_str), parseSec(idle_timeout_str),
+                    static_cast<uint32_t>(std::max(0, to_int(min_idle_str, 0))));
     node.ServerName = sni;
     if (!fp.empty())
         node.Fingerprint = fp;
     if (!alpn.empty())
         node.Alpn = split(alpn, ",");
+}
+
+void explodeMieru(std::string mieru, Proxy &node) {
+    if (!startsWith(mieru, "mierus://"))
+        return;
+    mieru.erase(0, 9);
+    std::string remarks, addition;
+    string_size pos = mieru.rfind('#');
+    if (pos != std::string::npos) {
+        remarks = urlDecode(mieru.substr(pos + 1));
+        mieru.erase(pos);
+    }
+    pos = mieru.rfind('?');
+    if (pos != std::string::npos) {
+        addition = mieru.substr(pos + 1);
+        mieru.erase(pos);
+    }
+    size_t at = mieru.rfind('@');
+    if (at == std::string::npos)
+        return;
+    std::string creds = mieru.substr(0, at);
+    std::string host = mieru.substr(at + 1);
+    while (!host.empty() && host.back() == '/')
+        host.pop_back();
+    host = stripHostBrackets(host);
+    size_t colon = creds.find(':');
+    if (colon == std::string::npos || host.empty())
+        return;
+    std::string username = urlDecode(creds.substr(0, colon));
+    std::string password = urlDecode(creds.substr(colon + 1));
+    std::string port_arg = urlDecode(getUrlArg(addition, "port"));
+    if (port_arg.empty())
+        return;
+    std::string ports;
+    std::string port = port_arg;
+    if (port_arg.find('-') != std::string::npos || port_arg.find(',') != std::string::npos) {
+        ports = port_arg;
+        port = extractFirstPort(port_arg);
+    }
+    if (port.empty() || port == "0")
+        return;
+    std::string transport = getFirstUrlArg(addition, {"protocol", "transport"});
+    std::string multiplexing = urlDecode(getUrlArg(addition, "multiplexing"));
+    std::string handshake_mode = getFirstUrlArg(addition, {"handshake-mode", "handshake_mode"});
+    std::string traffic_pattern = getFirstUrlArg(addition, {"traffic-pattern", "traffic_pattern"});
+    if (remarks.empty())
+        remarks = urlDecode(getUrlArg(addition, "profile"));
+    if (remarks.empty())
+        remarks = host + ":" + port_arg;
+    tribool udp;
+    std::string udp_str = getUrlArg(addition, "udp");
+    if (!udp_str.empty())
+        udp = (udp_str == "1" || udp_str == "true");
+    mieruConstruct(node, MIERU_DEFAULT_GROUP, remarks, host, port, ports, username, password, transport, multiplexing, handshake_mode, traffic_pattern, udp, "");
+}
+
+void explodeSSH(std::string ssh, Proxy &node) {
+    if (!startsWith(ssh, "ssh://"))
+        return;
+    ssh.erase(0, 6);
+    std::string remarks, addition;
+    string_size pos = ssh.rfind('#');
+    if (pos != std::string::npos) {
+        remarks = urlDecode(ssh.substr(pos + 1));
+        ssh.erase(pos);
+    }
+    pos = ssh.rfind('?');
+    if (pos != std::string::npos) {
+        addition = ssh.substr(pos + 1);
+        ssh.erase(pos);
+    }
+    std::string userinfo, hostport, host, port;
+    size_t at = ssh.rfind('@');
+    if (at != std::string::npos) {
+        userinfo = ssh.substr(0, at);
+        hostport = ssh.substr(at + 1);
+    } else {
+        hostport = ssh;
+    }
+    while (!hostport.empty() && hostport.back() == '/')
+        hostport.pop_back();
+    if (!splitHostPort(hostport, host, port)) {
+        if (!hostport.empty() && ((hostport.front() == '[' && hostport.back() == ']') || hostport.find(':') == std::string::npos)) {
+            host = stripHostBrackets(hostport);
+            port = "22";
+        } else {
+            return;
+        }
+    }
+    std::string username, password;
+    size_t colon = userinfo.find(':');
+    if (colon != std::string::npos) {
+        username = urlDecode(userinfo.substr(0, colon));
+        password = urlDecode(userinfo.substr(colon + 1));
+    } else {
+        username = urlDecode(userinfo);
+    }
+    std::string private_key = getFirstUrlArg(addition, {"private_key", "private-key", "pk"});
+    std::string passphrase = getFirstUrlArg(addition, {"private_key_passphrase", "private-key-passphrase", "passphrase"});
+    std::string host_key_str = getFirstUrlArg(addition, {"host_key", "host-key"});
+    std::string host_key_alg_str = getFirstUrlArg(addition, {"host_key_algorithms", "host-key-algorithms"});
+    std::string client_version = getFirstUrlArg(addition, {"client_version", "client-version"});
+    std::string server_fp = getFirstUrlArg(addition, {"server_fingerprint", "server-fingerprint"});
+    StringArray host_key, host_key_alg;
+    if (!host_key_str.empty())
+        host_key = split(host_key_str, ",");
+    if (!host_key_alg_str.empty())
+        host_key_alg = split(host_key_alg_str, ",");
+    if (remarks.empty())
+        remarks = host + ":" + port;
+    sshConstruct(node, SSH_DEFAULT_GROUP, remarks, host, port, username, password, private_key, passphrase, host_key, host_key_alg, client_version, server_fp, "");
+}
+
+void explodeNaive(std::string naive, Proxy &node) {
+    bool default_quic = startsWith(naive, "naive+quic://");
+    size_t scheme_end = naive.find("://");
+    if (scheme_end == std::string::npos)
+        return;
+    naive.erase(0, scheme_end + 3);
+    std::string remarks, addition;
+    string_size pos = naive.rfind('#');
+    if (pos != std::string::npos) {
+        remarks = urlDecode(naive.substr(pos + 1));
+        naive.erase(pos);
+    }
+    pos = naive.rfind('?');
+    if (pos != std::string::npos) {
+        addition = naive.substr(pos + 1);
+        naive.erase(pos);
+    }
+    std::string userinfo, hostport, host, port;
+    size_t at = naive.rfind('@');
+    if (at != std::string::npos) {
+        userinfo = naive.substr(0, at);
+        hostport = naive.substr(at + 1);
+    } else {
+        hostport = naive;
+    }
+    while (!hostport.empty() && hostport.back() == '/')
+        hostport.pop_back();
+    if (!splitHostPort(hostport, host, port)) {
+        if (!hostport.empty() && ((hostport.front() == '[' && hostport.back() == ']') || hostport.find(':') == std::string::npos)) {
+            host = stripHostBrackets(hostport);
+            port = "443";
+        } else {
+            return;
+        }
+    }
+    std::string username, password;
+    size_t colon = userinfo.find(':');
+    if (colon != std::string::npos) {
+        username = urlDecode(userinfo.substr(0, colon));
+        password = urlDecode(userinfo.substr(colon + 1));
+    } else {
+        username = urlDecode(userinfo);
+    }
+    std::string sni = getFirstUrlArg(addition, {"sni", "peer"});
+    std::string fp = getFirstUrlArg(addition, {"fp", "client-fingerprint", "fingerprint"});
+    std::string alpn_str = urlDecode(getUrlArg(addition, "alpn"));
+    StringArray alpn;
+    if (!alpn_str.empty())
+        alpn = split(alpn_str, ",");
+    tribool quic, uot, udp, tfo, scv;
+    std::string quic_str = getUrlArg(addition, "quic");
+    if (!quic_str.empty())
+        quic = (quic_str == "1" || quic_str == "true");
+    else if (default_quic)
+        quic = true;
+    std::string cc = getFirstUrlArg(addition, {"quic_congestion_control", "quic-congestion-control", "congestion_control"});
+    uint32_t insecure_concurrency = static_cast<uint32_t>(std::max(0, to_int(getFirstUrlArg(addition, {"insecure_concurrency", "insecure-concurrency"}), 0)));
+    std::string uot_str = getFirstUrlArg(addition, {"uot", "udp_over_tcp", "udp-over-tcp"});
+    if (!uot_str.empty())
+        uot = (uot_str == "1" || uot_str == "true");
+    uint32_t uot_version = static_cast<uint32_t>(std::max(0, to_int(getFirstUrlArg(addition, {"uot_version", "udp_over_tcp_version", "udp-over-tcp-version"}), 0)));
+    std::string udp_str = getUrlArg(addition, "udp");
+    if (!udp_str.empty())
+        udp = (udp_str == "1" || udp_str == "true");
+    std::string tfo_str = getUrlArg(addition, "tfo");
+    if (!tfo_str.empty())
+        tfo = (tfo_str == "1" || tfo_str == "true");
+    scv = getUrlArg(addition, "insecure");
+    if (scv.is_undef())
+        scv = getUrlArg(addition, "allowInsecure");
+    if (remarks.empty())
+        remarks = host + ":" + port;
+    naiveConstruct(node, NAIVE_DEFAULT_GROUP, remarks, host, port, username, password, sni, fp, alpn, quic, cc, insecure_concurrency, uot, uot_version, udp, tfo, scv, "");
+    std::string extra_headers_str = getFirstUrlArg(addition, {"extra_headers", "extra-headers"});
+    if (!extra_headers_str.empty()) {
+        for (const auto &entry : split(extra_headers_str, "|")) {
+            size_t hdr_colon = entry.find(':');
+            if (hdr_colon != std::string::npos && hdr_colon > 0)
+                node.ExtraHeaders[trim(entry.substr(0, hdr_colon))] = trim(entry.substr(hdr_colon + 1));
+        }
+    }
 }
 
 void explodeTuic(std::string tuic, Proxy &node) {
@@ -2842,7 +3284,7 @@ bool explodeSurge(std::string surge, std::vector<Proxy> &nodes)
         configs = split(config, ",");
         if(configs.size() < 3)
             continue;
-        switch(hash_(configs[0]))
+        switch(hash_(toLower(trim(configs[0]))))
         {
         case "direct"_hash:
         case "reject"_hash:
@@ -3001,11 +3443,8 @@ bool explodeSurge(std::string surge, std::vector<Proxy> &nodes)
 
             for(i = 3; i < configs.size(); i++)
             {
-                vArray = split(configs[i], "=");
-                if(vArray.size() != 2)
+                if(!parseKV(configs[i], itemName, itemVal))
                     continue;
-                itemName = trim(vArray[0]);
-                itemVal = trim(vArray[1]);
                 switch(hash_(itemName))
                 {
                 case "username"_hash:
@@ -3094,11 +3533,13 @@ bool explodeSurge(std::string surge, std::vector<Proxy> &nodes)
 
             for(i = 3; i < configs.size(); i++)
             {
-                vArray = split(configs[i], "=");
-                if(vArray.size() != 2)
+                if(i == 3 && configs[i].find('=') == std::string::npos)
+                {
+                    password = unquoteValue(configs[i]);
                     continue;
-                itemName = trim(vArray[0]);
-                itemVal = trim(vArray[1]);
+                }
+                if(!parseKV(configs[i], itemName, itemVal))
+                    continue;
                 switch(hash_(itemName))
                 {
                 case "password"_hash:
@@ -3131,11 +3572,13 @@ bool explodeSurge(std::string surge, std::vector<Proxy> &nodes)
 
             for(i = 3; i < configs.size(); i++)
             {
-                vArray = split(configs[i], "=");
-                if(vArray.size() != 2)
+                if(i == 3 && configs[i].find('=') == std::string::npos)
+                {
+                    password = unquoteValue(configs[i]);
                     continue;
-                itemName = trim(vArray[0]);
-                itemVal = trim(vArray[1]);
+                }
+                if(!parseKV(configs[i], itemName, itemVal))
+                    continue;
                 switch(hash_(itemName))
                 {
                 case "psk"_hash:
@@ -3226,6 +3669,10 @@ bool explodeSurge(std::string surge, std::vector<Proxy> &nodes)
             parsePeers(node, peer);
             break;
         case "anytls"_hash:
+        {
+            std::string fp;
+            StringArray alpn_list;
+            uint32_t idle_check = 0, idle_timeout = 0, min_idle = 0;
             server = trim(configs[1]);
             port = trim(configs[2]);
             if(port == "0")
@@ -3233,18 +3680,162 @@ bool explodeSurge(std::string surge, std::vector<Proxy> &nodes)
 
             for(i = 3; i < configs.size(); i++)
             {
-                vArray = split(configs[i], "=");
-                if(vArray.size() != 2)
+                if(i == 3 && configs[i].find('=') == std::string::npos)
+                {
+                    password = unquoteValue(configs[i]);
                     continue;
-                itemName = trim(vArray[0]);
-                itemVal = trim(vArray[1]);
+                }
+                if(!parseKV(configs[i], itemName, itemVal))
+                    continue;
                 switch(hash_(itemName))
                 {
                 case "password"_hash:
                     password = itemVal;
                     break;
                 case "sni"_hash:
+                case "tls-name"_hash:
                     host = itemVal;
+                    break;
+                case "udp"_hash:
+                case "udp-relay"_hash:
+                    udp = itemVal;
+                    break;
+                case "tfo"_hash:
+                case "fast-open"_hash:
+                    tfo = itemVal;
+                    break;
+                case "skip-cert-verify"_hash:
+                    scv = itemVal;
+                    break;
+                case "alpn"_hash:
+                    if(!itemVal.empty())
+                        alpn_list = split(itemVal, ",");
+                    break;
+                case "tls-fingerprint"_hash:
+                case "tls-cert-sha256"_hash:
+                case "server-cert-fingerprint-sha256"_hash:
+                    fp = itemVal;
+                    break;
+                case "idle-session-check-interval"_hash:
+                    idle_check = static_cast<uint32_t>(std::max(0, to_int(itemVal, 0)));
+                    break;
+                case "idle-session-timeout"_hash:
+                    idle_timeout = static_cast<uint32_t>(std::max(0, to_int(itemVal, 0)));
+                    break;
+                case "min-idle-session"_hash:
+                    min_idle = static_cast<uint32_t>(std::max(0, to_int(itemVal, 0)));
+                    break;
+                }
+            }
+
+            anyTLSConstruct(node, ANYTLS_DEFAULT_GROUP, remarks, server, port, password, host, udp, tfo, scv, "", idle_check, idle_timeout, min_idle);
+            if(!fp.empty())
+                node.Fingerprint = fp;
+            if(!alpn_list.empty())
+                node.Alpn = alpn_list;
+            break;
+        }
+        case "hysteria2"_hash:
+        {
+            std::string ports_str, hop_int, obfs_type, obfs_pass, down_str, fp, alpn_str;
+            server = trim(configs[1]);
+            port = trim(configs[2]);
+            if(port == "0")
+                continue;
+
+            for(i = 3; i < configs.size(); i++)
+            {
+                if(i == 3 && configs[i].find('=') == std::string::npos)
+                {
+                    password = unquoteValue(configs[i]);
+                    continue;
+                }
+                if(!parseKV(configs[i], itemName, itemVal))
+                    continue;
+                switch(hash_(itemName))
+                {
+                case "password"_hash:
+                    password = itemVal;
+                    break;
+                case "download-bandwidth"_hash:
+                    down_str = itemVal;
+                    break;
+                case "salamander-password"_hash:
+                    obfs_type = "salamander";
+                    obfs_pass = itemVal;
+                    break;
+                case "gecko-password"_hash:
+                    obfs_type = "gecko";
+                    obfs_pass = itemVal;
+                    break;
+                case "port-hopping"_hash:
+                case "server-ports"_hash:
+                    ports_str = replaceAllDistinct(itemVal, ";", ",");
+                    break;
+                case "port-hopping-interval"_hash:
+                case "hop-interval"_hash:
+                    hop_int = itemVal;
+                    break;
+                case "sni"_hash:
+                case "tls-name"_hash:
+                    host = itemVal;
+                    break;
+                case "skip-cert-verify"_hash:
+                    scv = itemVal;
+                    break;
+                case "server-cert-fingerprint-sha256"_hash:
+                case "tls-cert-sha256"_hash:
+                    fp = itemVal;
+                    break;
+                case "alpn"_hash:
+                    alpn_str = itemVal;
+                    break;
+                case "tfo"_hash:
+                case "fast-open"_hash:
+                    tfo = itemVal;
+                    break;
+                case "udp"_hash:
+                case "udp-relay"_hash:
+                    udp = itemVal;
+                    break;
+                }
+            }
+            hysteria2Construct(node, HYSTERIA2_DEFAULT_GROUP, remarks, server, port, ports_str, "", down_str, password, obfs_type, obfs_pass, host, fp, alpn_str, "", "", "", hop_int, tfo, scv, "");
+            if(!udp.is_undef())
+                node.UDP = udp;
+            break;
+        }
+        case "tuic"_hash:
+        case "tuic-v5"_hash:
+        {
+            std::string cc, udp_mode, alpn_str;
+            server = trim(configs[1]);
+            port = trim(configs[2]);
+            if(port == "0")
+                continue;
+
+            for(i = 3; i < configs.size(); i++)
+            {
+                if(!parseKV(configs[i], itemName, itemVal))
+                    continue;
+                switch(hash_(itemName))
+                {
+                case "uuid"_hash:
+                    id = itemVal;
+                    break;
+                case "password"_hash:
+                case "token"_hash:
+                    if(password.empty() || itemName == "password")
+                        password = itemVal;
+                    break;
+                case "sni"_hash:
+                    host = itemVal;
+                    break;
+                case "skip-cert-verify"_hash:
+                    scv = itemVal;
+                    break;
+                case "alpn"_hash:
+                    alpn_str = itemVal;
                     break;
                 case "udp-relay"_hash:
                     udp = itemVal;
@@ -3252,16 +3843,228 @@ bool explodeSurge(std::string surge, std::vector<Proxy> &nodes)
                 case "tfo"_hash:
                     tfo = itemVal;
                     break;
-                case "skip-cert-verify"_hash:
-                    scv = itemVal;
+                case "congestion-controller"_hash:
+                    cc = itemVal;
+                    break;
+                case "udp-relay-mode"_hash:
+                    udp_mode = itemVal;
                     break;
                 }
             }
-
-            anyTLSConstruct(node, ANYTLS_DEFAULT_GROUP, remarks, server, port, password, host, udp, tfo, scv, "");
+            tuicConstruct(node, TUIC_DEFAULT_GROUP, remarks, server, port, id, password, cc, alpn_str, host, udp_mode, udp, tfo, scv, tribool(), tribool(), 0, "");
             break;
+        }
+        case "vless"_hash:
+        {
+            std::string flow, encryption, pbk, sid, xhttp_mode, fp;
+            StringArray alpn_list;
+            bool tls_flag = false;
+            net = "tcp";
+            server = trim(configs[1]);
+            port = trim(configs[2]);
+            if(port == "0")
+                continue;
+
+            for(i = 3; i < configs.size(); i++)
+            {
+                if(i == 3 && configs[i].find('=') == std::string::npos)
+                {
+                    id = unquoteValue(configs[i]);
+                    continue;
+                }
+                if(!parseKV(configs[i], itemName, itemVal))
+                    continue;
+                switch(hash_(itemName))
+                {
+                case "username"_hash:
+                case "uuid"_hash:
+                    id = itemVal;
+                    break;
+                case "transport"_hash:
+                    net = itemVal;
+                    break;
+                case "ws"_hash:
+                    if(itemVal == "true")
+                        net = "ws";
+                    break;
+                case "xhttp"_hash:
+                    if(itemVal == "true")
+                        net = "xhttp";
+                    break;
+                case "grpc"_hash:
+                    if(itemVal == "true")
+                        net = "grpc";
+                    break;
+                case "ws-path"_hash:
+                case "path"_hash:
+                case "xhttp-path"_hash:
+                case "grpc-service-name"_hash:
+                    path = itemVal;
+                    break;
+                case "host"_hash:
+                case "xhttp-host"_hash:
+                    host = itemVal;
+                    break;
+                case "ws-headers"_hash:
+                    for(const auto &h_entry : split(itemVal, "|"))
+                    {
+                        size_t colon = h_entry.find(':');
+                        if(colon != std::string::npos && toLower(trim(h_entry.substr(0, colon))) == "host")
+                            host = trim(h_entry.substr(colon + 1));
+                    }
+                    break;
+                case "xhttp-mode"_hash:
+                    xhttp_mode = itemVal;
+                    break;
+                case "flow"_hash:
+                    flow = itemVal;
+                    break;
+                case "encryption"_hash:
+                    encryption = itemVal;
+                    break;
+                case "reality-public-key"_hash:
+                case "public-key"_hash:
+                    pbk = itemVal;
+                    break;
+                case "reality-short-id"_hash:
+                case "short-id"_hash:
+                    sid = itemVal;
+                    break;
+                case "tls"_hash:
+                case "over-tls"_hash:
+                    tls_flag = (itemVal == "true");
+                    break;
+                case "sni"_hash:
+                case "tls-name"_hash:
+                    edge = itemVal;
+                    break;
+                case "skip-cert-verify"_hash:
+                    scv = itemVal;
+                    break;
+                case "alpn"_hash:
+                    if(!itemVal.empty())
+                        alpn_list = split(itemVal, ",");
+                    break;
+                case "server-cert-fingerprint-sha256"_hash:
+                case "tls-cert-sha256"_hash:
+                case "client-fingerprint"_hash:
+                    fp = itemVal;
+                    break;
+                case "udp"_hash:
+                case "udp-relay"_hash:
+                    udp = itemVal;
+                    break;
+                case "tfo"_hash:
+                case "fast-open"_hash:
+                    tfo = itemVal;
+                    break;
+                }
+            }
+            commonConstruct(node, ProxyType::VLESS, VLESS_DEFAULT_GROUP, remarks, server, port, udp, tfo, scv, tribool(), "");
+            node.UserId = id;
+            node.TransferProtocol = net;
+            node.Path = path;
+            node.Host = host;
+            node.XhttpMode = xhttp_mode;
+            node.Flow = flow;
+            node.EncryptMethod = encryption;
+            node.RealityPublicKey = pbk;
+            node.RealityShortId = sid;
+            node.TLSSecure = tls_flag || !pbk.empty();
+            node.SNI = edge;
+            node.ServerName = edge.empty() ? host : edge;
+            if(!fp.empty())
+                node.Fingerprint = fp;
+            if(!alpn_list.empty())
+                node.Alpn = alpn_list;
+            break;
+        }
+        case "mieru"_hash:
+        {
+            std::string transport = "TCP", multiplexing, handshake_mode, traffic_pattern, ports_str;
+            server = trim(configs[1]);
+            port = trim(configs[2]);
+            if(port == "0")
+                continue;
+
+            for(i = 3; i < configs.size(); i++)
+            {
+                if(configs[i].find('=') == std::string::npos)
+                {
+                    if(i == 3)
+                        username = unquoteValue(configs[i]);
+                    else if(i == 4)
+                        password = unquoteValue(configs[i]);
+                    continue;
+                }
+                if(!parseKV(configs[i], itemName, itemVal))
+                    continue;
+                switch(hash_(itemName))
+                {
+                case "username"_hash:
+                    username = itemVal;
+                    break;
+                case "password"_hash:
+                    password = itemVal;
+                    break;
+                case "transport"_hash:
+                case "protocol"_hash:
+                    transport = itemVal;
+                    break;
+                case "port-range"_hash:
+                    ports_str = itemVal;
+                    break;
+                case "multiplexing"_hash:
+                    multiplexing = itemVal;
+                    break;
+                case "handshake-mode"_hash:
+                    handshake_mode = itemVal;
+                    break;
+                case "traffic-pattern"_hash:
+                    traffic_pattern = itemVal;
+                    break;
+                case "udp"_hash:
+                case "udp-relay"_hash:
+                    udp = itemVal;
+                    break;
+                }
+            }
+            mieruConstruct(node, MIERU_DEFAULT_GROUP, remarks, server, port, ports_str, username, password, transport, multiplexing, handshake_mode, traffic_pattern, udp, "");
+            break;
+        }
+        case "ssh"_hash:
+        {
+            std::string server_fp, priv_key;
+            server = trim(configs[1]);
+            port = trim(configs[2]);
+            if(port == "0")
+                continue;
+
+            for(i = 3; i < configs.size(); i++)
+            {
+                if(!parseKV(configs[i], itemName, itemVal))
+                    continue;
+                switch(hash_(itemName))
+                {
+                case "username"_hash:
+                    username = itemVal;
+                    break;
+                case "password"_hash:
+                    password = itemVal;
+                    break;
+                case "private-key"_hash:
+                    priv_key = itemVal;
+                    break;
+                case "server-fingerprint"_hash:
+                    server_fp = itemVal;
+                    break;
+                }
+            }
+            sshConstruct(node, SSH_DEFAULT_GROUP, remarks, server, port, username, password, priv_key, "", StringArray{}, StringArray{}, "", server_fp, "");
+            break;
+        }
         default:
-            switch(hash_(remarks))
+            switch(hash_(toLower(trim(remarks))))
             {
             case "shadowsocks"_hash: //quantumult x style ss/ssr link
                 server = trim(configs[0].substr(0, configs[0].rfind(":")));
@@ -3531,41 +4334,235 @@ bool explodeSurge(std::string surge, std::vector<Proxy> &nodes)
                 httpConstruct(node, HTTP_DEFAULT_GROUP, remarks, server, port, username, password, tls == "true", tfo, scv, tls13);
                 break;
             case "anytls"_hash: //quantumult x style anytls link
-                server = trim(configs[0].substr(0, configs[0].rfind(':')));
-                port = trim(configs[0].substr(configs[0].rfind(':') + 1));
-                if (port == "0")
+            {
+                if(!splitHostPort(trim(configs[0]), server, port) || port == "0")
                     continue;
+                std::string qx_remarks, fp;
+                uint32_t idle_check = 0, idle_timeout = 0, min_idle = 0;
 
-                for (i = 1; i < configs.size(); i++) {
-                    vArray = split(trim(configs[i]), "=");
-                    if (vArray.size() != 2)
+                for(i = 1; i < configs.size(); i++)
+                {
+                    if(!parseKV(configs[i], itemName, itemVal))
                         continue;
-                    itemName = trim(vArray[0]);
-                    itemVal = trim(vArray[1]);
-                    switch (hash_(itemName)) {
-                        case "password"_hash:
-                            password = itemVal;
-                            break;
-                        case "tag"_hash:
-                            remarks = itemVal;
-                            break;
-                        case "sni"_hash:
-                            host = itemVal;
-                            break;
-                        case "udp-relay"_hash:
-                            udp = itemVal;
-                            break;
-                        case "fast-open"_hash:
-                            tfo = itemVal;
-                            break;
-                        case "tls-verification"_hash:
-                            scv = itemVal == "false";
-                            break;
-                        case "tls13"_hash:
-                            tls13 = itemVal;
-                            break;
+                    switch(hash_(itemName))
+                    {
+                    case "password"_hash:
+                        password = itemVal;
+                        break;
+                    case "tag"_hash:
+                        qx_remarks = itemVal;
+                        break;
+                    case "sni"_hash:
+                    case "tls-host"_hash:
+                        host = itemVal;
+                        break;
+                    case "udp-relay"_hash:
+                        udp = itemVal;
+                        break;
+                    case "fast-open"_hash:
+                        tfo = itemVal;
+                        break;
+                    case "tls-verification"_hash:
+                        scv = itemVal == "false";
+                        break;
+                    case "tls-cert-sha256"_hash:
+                        fp = itemVal;
+                        break;
+                    case "idle-session-check-interval"_hash:
+                        idle_check = static_cast<uint32_t>(std::max(0, to_int(itemVal, 0)));
+                        break;
+                    case "idle-session-timeout"_hash:
+                        idle_timeout = static_cast<uint32_t>(std::max(0, to_int(itemVal, 0)));
+                        break;
+                    case "min-idle-session"_hash:
+                        min_idle = static_cast<uint32_t>(std::max(0, to_int(itemVal, 0)));
+                        break;
                     }
                 }
+                if(qx_remarks.empty())
+                    qx_remarks = server + ":" + port;
+                anyTLSConstruct(node, ANYTLS_DEFAULT_GROUP, qx_remarks, server, port, password, host, udp, tfo, scv, "", idle_check, idle_timeout, min_idle);
+                if(!fp.empty())
+                    node.Fingerprint = fp;
+                break;
+            }
+            case "vless"_hash: //quantumult x style vless link
+            {
+                if(!splitHostPort(trim(configs[0]), server, port) || port == "0")
+                    continue;
+                std::string qx_remarks, flow, fp, alpn_str;
+                net = "tcp";
+
+                for(i = 1; i < configs.size(); i++)
+                {
+                    if(!parseKV(configs[i], itemName, itemVal))
+                        continue;
+                    switch(hash_(itemName))
+                    {
+                    case "password"_hash:
+                        id = itemVal;
+                        break;
+                    case "tag"_hash:
+                        qx_remarks = itemVal;
+                        break;
+                    case "obfs"_hash:
+                        switch(hash_(itemVal))
+                        {
+                        case "ws"_hash:
+                            net = "ws";
+                            break;
+                        case "wss"_hash:
+                            net = "ws";
+                            tls = "true";
+                            break;
+                        case "over-tls"_hash:
+                            tls = "true";
+                            break;
+                        }
+                        break;
+                    case "over-tls"_hash:
+                        if(itemVal == "true")
+                            tls = "true";
+                        break;
+                    case "obfs-host"_hash:
+                        host = itemVal;
+                        break;
+                    case "obfs-uri"_hash:
+                        path = itemVal;
+                        break;
+                    case "tls-host"_hash:
+                        edge = itemVal;
+                        break;
+                    case "vless-flow"_hash:
+                        flow = itemVal;
+                        break;
+                    case "tls-verification"_hash:
+                        scv = itemVal == "false";
+                        break;
+                    case "tls-cert-sha256"_hash:
+                        fp = itemVal;
+                        break;
+                    case "tls-alpn"_hash:
+                        alpn_str = itemVal;
+                        break;
+                    case "udp-relay"_hash:
+                        udp = itemVal;
+                        break;
+                    case "fast-open"_hash:
+                        tfo = itemVal;
+                        break;
+                    }
+                }
+                if(qx_remarks.empty())
+                    qx_remarks = server + ":" + port;
+                commonConstruct(node, ProxyType::VLESS, VLESS_DEFAULT_GROUP, qx_remarks, server, port, udp, tfo, scv, tribool(), "");
+                node.UserId = id;
+                node.TransferProtocol = net;
+                node.Host = host;
+                node.Path = path;
+                node.Flow = flow;
+                node.TLSSecure = (tls == "true");
+                node.SNI = edge;
+                node.ServerName = edge.empty() ? host : edge;
+                if(!fp.empty())
+                    node.Fingerprint = fp;
+                if(!alpn_str.empty())
+                    node.Alpn = split(alpn_str, ",");
+                break;
+            }
+            case "hysteria2"_hash: //quantumult x style hysteria2 link
+            {
+                if(!splitHostPort(trim(configs[0]), server, port) || port == "0")
+                    continue;
+                std::string qx_remarks, ports_str, hop_int, obfs_type, obfs_pass, down_str, fp, alpn_str;
+
+                for(i = 1; i < configs.size(); i++)
+                {
+                    if(!parseKV(configs[i], itemName, itemVal))
+                        continue;
+                    switch(hash_(itemName))
+                    {
+                    case "password"_hash:
+                        password = itemVal;
+                        break;
+                    case "tag"_hash:
+                        qx_remarks = itemVal;
+                        break;
+                    case "port-hopping"_hash:
+                        ports_str = itemVal;
+                        break;
+                    case "port-hopping-interval"_hash:
+                        hop_int = itemVal;
+                        break;
+                    case "salamander-password"_hash:
+                        obfs_type = "salamander";
+                        obfs_pass = itemVal;
+                        break;
+                    case "gecko-password"_hash:
+                        obfs_type = "gecko";
+                        obfs_pass = itemVal;
+                        break;
+                    case "tls-host"_hash:
+                        host = itemVal;
+                        break;
+                    case "tls-verification"_hash:
+                        scv = itemVal == "false";
+                        break;
+                    case "tls-cert-sha256"_hash:
+                        fp = itemVal;
+                        break;
+                    case "tls-alpn"_hash:
+                        alpn_str = itemVal;
+                        break;
+                    case "download-bandwidth"_hash:
+                        down_str = itemVal;
+                        break;
+                    case "udp-relay"_hash:
+                        udp = itemVal;
+                        break;
+                    case "fast-open"_hash:
+                        tfo = itemVal;
+                        break;
+                    }
+                }
+                if(qx_remarks.empty())
+                    qx_remarks = server + ":" + port;
+                hysteria2Construct(node, HYSTERIA2_DEFAULT_GROUP, qx_remarks, server, port, ports_str, "", down_str, password, obfs_type, obfs_pass, host, fp, alpn_str, "", "", "", hop_int, tfo, scv, "");
+                if(!udp.is_undef())
+                    node.UDP = udp;
+                break;
+            }
+            case "mieru"_hash: //quantumult x style mieru link
+            {
+                if(!splitHostPort(trim(configs[0]), server, port) || port == "0")
+                    continue;
+                std::string qx_remarks;
+
+                for(i = 1; i < configs.size(); i++)
+                {
+                    if(!parseKV(configs[i], itemName, itemVal))
+                        continue;
+                    switch(hash_(itemName))
+                    {
+                    case "username"_hash:
+                        username = itemVal;
+                        break;
+                    case "password"_hash:
+                        password = itemVal;
+                        break;
+                    case "tag"_hash:
+                        qx_remarks = itemVal;
+                        break;
+                    case "udp-relay"_hash:
+                        udp = itemVal;
+                        break;
+                    }
+                }
+                if(qx_remarks.empty())
+                    qx_remarks = server + ":" + port;
+                mieruConstruct(node, MIERU_DEFAULT_GROUP, qx_remarks, server, port, "", username, password, "TCP", "", "", "", udp, "");
+                break;
+            }
             default:
                 continue;
             }
@@ -3739,6 +4736,12 @@ void explode(const std::string &link, Proxy &node)
         explodeOneSocks(link, node);
     else if(startsWith(link, "heysocks://") || startsWith(link, "xhttp://"))
         explodeHeySocks(link, node);
+    else if(startsWith(link, "mierus://"))
+        explodeMieru(link, node);
+    else if(startsWith(link, "ssh://"))
+        explodeSSH(link, node);
+    else if(startsWith(link, "naive+https://") || startsWith(link, "naive+quic://"))
+        explodeNaive(link, node);
     else if(isLink(link))
         explodeHTTPSub(link, node);
 }
@@ -3785,12 +4788,12 @@ void explodeSub(std::string sub, std::vector<Proxy> &nodes)
     if(!processed)
     {
         std::string decoded = urlSafeBase64Decode(sub);
-        if(regFind(decoded, "(?:vmess|vless|ss|ssr|trojan|trojan-go|hysteria|hy|hysteria2|hy2|tuic|wireguard|wg|anytls|onesocks|os|heysocks|xhttp)://") ||
-           regFind(decoded, "(?:vmess|shadowsocks|http|trojan)\\s*?="))
+        if(regFind(decoded, "(?:vmess|vless|ss|ssr|trojan|trojan-go|hysteria|hy|hysteria2|hy2|tuic|wireguard|wg|anytls|onesocks|os|heysocks|xhttp|mierus|ssh|naive\\+https|naive\\+quic)://") ||
+           regFind(decoded, "(?:vmess|vless|shadowsocks|http|trojan|hysteria2|anytls|mieru)\\s*?="))
         {
             sub = decoded;
         }
-        else if(regFind(sub, "(?:vmess|vless|ss|ssr|trojan|trojan-go|hysteria|hy|hysteria2|hy2|tuic|wireguard|wg|anytls|onesocks|os|heysocks|xhttp)://"))
+        else if(regFind(sub, "(?:vmess|vless|ss|ssr|trojan|trojan-go|hysteria|hy|hysteria2|hy2|tuic|wireguard|wg|anytls|onesocks|os|heysocks|xhttp|mierus|ssh|naive\\+https|naive\\+quic)://"))
         {
             // raw plain text subscription, keep sub
         }
@@ -3798,7 +4801,7 @@ void explodeSub(std::string sub, std::vector<Proxy> &nodes)
         {
             sub = decoded;
         }
-        if(regFind(sub, "(vmess|shadowsocks|http|trojan)\\s*?="))
+        if(regFind(sub, "(vmess|vless|shadowsocks|http|trojan|hysteria2|anytls|mieru)\\s*?="))
         {
             if(explodeSurge(sub, nodes))
                 return;

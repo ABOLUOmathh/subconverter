@@ -317,6 +317,38 @@ uri = "/trojan"
 target = "/sub?target=trojan"
 
 [[aliases]]
+uri = "/vless"
+target = "/sub?target=vless"
+
+[[aliases]]
+uri = "/hy2"
+target = "/sub?target=hy2"
+
+[[aliases]]
+uri = "/tuic"
+target = "/sub?target=tuic"
+
+[[aliases]]
+uri = "/anytls"
+target = "/sub?target=anytls"
+
+[[aliases]]
+uri = "/mieru"
+target = "/sub?target=mieru"
+
+[[aliases]]
+uri = "/ssh"
+target = "/sub?target=ssh"
+
+[[aliases]]
+uri = "/naive"
+target = "/sub?target=naive"
+
+[[aliases]]
+uri = "/mixed"
+target = "/sub?target=mixed"
+
+[[aliases]]
 uri = "/test"
 target = "/render?path=templates/test.tpl"
 

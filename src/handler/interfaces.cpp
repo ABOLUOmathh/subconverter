@@ -556,6 +556,7 @@ std::string subconverter(RESPONSE_CALLBACK_ARGS)
     case "ss"_hash: case "ssd"_hash: case "ssr"_hash: case "sssub"_hash: case "v2ray"_hash: case "trojan"_hash: case "mixed"_hash:
     case "vless"_hash: case "hysteria"_hash: case "hysteria2"_hash: case "hy2"_hash: case "tuic"_hash: case "wireguard"_hash: case "wg"_hash: case "anytls"_hash:
     case "onesocks"_hash: case "os"_hash: case "heysocks"_hash: case "hs"_hash:
+    case "mieru"_hash: case "ssh"_hash: case "naive"_hash:
         lSimpleSubscription = true;
         break;
     case "clash"_hash: case "clashr"_hash: case "surge"_hash: case "quan"_hash: case "quanx"_hash: case "loon"_hash: case "surfboard"_hash: case "mellow"_hash: case "singbox"_hash:
@@ -1265,6 +1266,24 @@ std::string subconverter(RESPONSE_CALLBACK_ARGS)
         output_content = proxyToSingle(nodes, 1024, ext);
         if(argUpload)
             uploadGist("heysocks", argUploadPath, output_content, false);
+        break;
+    case "mieru"_hash:
+        writeLog(0, "Generate target: Mieru", LOG_LEVEL_INFO);
+        output_content = proxyToSingle(nodes, 2048, ext);
+        if(argUpload)
+            uploadGist("mieru", argUploadPath, output_content, false);
+        break;
+    case "ssh"_hash:
+        writeLog(0, "Generate target: SSH", LOG_LEVEL_INFO);
+        output_content = proxyToSingle(nodes, 4096, ext);
+        if(argUpload)
+            uploadGist("ssh", argUploadPath, output_content, false);
+        break;
+    case "naive"_hash:
+        writeLog(0, "Generate target: NaiveProxy", LOG_LEVEL_INFO);
+        output_content = proxyToSingle(nodes, 8192, ext);
+        if(argUpload)
+            uploadGist("naive", argUploadPath, output_content, false);
         break;
     case "mixed"_hash:
         writeLog(0, "Generate target: Standard Subscription", LOG_LEVEL_INFO);

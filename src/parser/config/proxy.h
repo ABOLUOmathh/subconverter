@@ -1,6 +1,7 @@
 #ifndef PROXY_H_INCLUDED
 #define PROXY_H_INCLUDED
 
+#include <map>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,9 @@ enum class ProxyType
     OneSocks,
     HeySocks,
     TUIC,
+    Mieru,
+    SSH,
+    Naive,
 };
 
 inline String getProxyTypeName(ProxyType type)
@@ -66,6 +70,12 @@ inline String getProxyTypeName(ProxyType type)
         return "HeySocks";
     case ProxyType::TUIC:
         return "TUIC";
+    case ProxyType::Mieru:
+        return "Mieru";
+    case ProxyType::SSH:
+        return "SSH";
+    case ProxyType::Naive:
+        return "Naive";
     default:
         return "Unknown";
     }
@@ -164,6 +174,29 @@ struct Proxy
     tribool ReduceRtt;
     tribool DisableSni;
     uint16_t RequestTimeout = 0;
+
+    // VLESS XHTTP & AnyTLS session extensions
+    String XhttpMode;
+    uint32_t IdleSessionCheckInterval = 0;
+    uint32_t IdleSessionTimeout = 0;
+    uint32_t MinIdleSession = 0;
+
+    // Mieru extensions
+    String Multiplexing;
+    String HandshakeMode;
+    String TrafficPattern;
+
+    // SSH extensions
+    String PrivateKeyPassphrase;
+    StringArray HostKey;
+    StringArray HostKeyAlgorithms;
+    String ClientVersion;
+    String ServerFingerprint;
+
+    // NaiveProxy extensions
+    tribool QUIC;
+    uint32_t InsecureConcurrency = 0;
+    std::map<String, String> ExtraHeaders;
 };
 
 #define SS_DEFAULT_GROUP "SSProvider"
@@ -181,5 +214,8 @@ struct Proxy
 #define ONESOCKS_DEFAULT_GROUP "OneSocksProvider"
 #define HEYSOCKS_DEFAULT_GROUP "HeySocksProvider"
 #define TUIC_DEFAULT_GROUP "TuicProvider"
+#define MIERU_DEFAULT_GROUP "MieruProvider"
+#define SSH_DEFAULT_GROUP "SSHProvider"
+#define NAIVE_DEFAULT_GROUP "NaiveProvider"
 
 #endif // PROXY_H_INCLUDED
