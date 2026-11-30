@@ -83,7 +83,19 @@ struct CacheEntryMeta
     bool has_body = false;
     bool has_header = false;
     std::time_t mtime = 0;
+    uint64_t mtime_ns = 0;
 };
+
+uint64_t extractStatMtimeNs(const struct stat &st)
+{
+#if defined(__APPLE__)
+    return static_cast<uint64_t>(st.st_mtimespec.tv_sec) * 1000000000ULL + static_cast<uint64_t>(st.st_mtimespec.tv_nsec);
+#elif defined(__linux__)
+    return static_cast<uint64_t>(st.st_mtim.tv_sec) * 1000000000ULL + static_cast<uint64_t>(st.st_mtim.tv_nsec);
+#else
+    return static_cast<uint64_t>(st.st_mtime) * 1000000000ULL;
+#endif
+}
 
 std::atomic<uint64_t> gCacheWrites {0};
 std::atomic<std::time_t> gLastPruneTime {0};
@@ -118,6 +130,7 @@ void pruneCacheLocked(const std::string &keep_key)
             meta.key = file;
             meta.has_body = true;
             meta.mtime = st.st_mtime;
+            meta.mtime_ns = extractStatMtimeNs(st);
         }
         return 0;
     });
@@ -153,7 +166,9 @@ void pruneCacheLocked(const std::string &keep_key)
         const size_t allowed_survivors = max_entries > protected_count ? (max_entries - protected_count) : 0;
         const size_t excess = survivors.size() - allowed_survivors;
         std::sort(survivors.begin(), survivors.end(), [](const CacheEntryMeta &a, const CacheEntryMeta &b) {
-            return a.mtime < b.mtime;
+            if(a.mtime_ns != b.mtime_ns)
+                return a.mtime_ns < b.mtime_ns;
+            return a.key < b.key;
         });
         for(size_t i = 0; i < excess; ++i)
             removeCachePair(survivors[i].key);

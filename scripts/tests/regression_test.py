@@ -312,6 +312,7 @@ class FixtureState:
         self.lock = threading.Lock()
         self.hits = {}
         self.rt_payload = ""
+        self.rt_slots = {}
 
     def record(self, path):
         with self.lock:
@@ -339,7 +340,10 @@ def make_handler(state):
                 self.end_headers()
                 self.wfile.write(body)
             elif path == "/rt-uris":
-                body = state.rt_payload.encode("utf-8")
+                qs = urllib.parse.parse_qs(parsed.query)
+                slot = qs.get("slot", [""])[0]
+                raw = state.rt_slots.get(slot, state.rt_payload) if slot else state.rt_payload
+                body = raw.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain; charset=utf-8")
                 self.end_headers()
@@ -788,8 +792,8 @@ def main():
             assert_true(st_s == 200 and expected_prefix in bd_s, f"alias /{single_tgt} failed: {st_s} {bd_s}")
         st_m2, _, p2_mixed_b64 = http_get(f"{base_url}/sub?target=mixed&url={p2_src}")
         assert_true(st_m2 == 200, "part2 mixed failed")
-        state.rt_payload = p2_mixed_b64
-        rt2_src = urllib.parse.quote(f"http://127.0.0.1:{mock_port}/rt-uris", safe="")
+        state.rt_slots["part2"] = p2_mixed_b64
+        rt2_src = urllib.parse.quote(f"http://127.0.0.1:{mock_port}/rt-uris?slot=part2", safe="")
         st_rt2_c, _, rt2_clash_body = http_get(f"{base_url}/sub?target=clash&new_name=true&url={rt2_src}")
         assert_true(st_rt2_c == 200, f"part2 uri roundtrip clash failed: {st_rt2_c} {rt2_clash_body}")
         rt2_clash = yaml.safe_load(rt2_clash_body)
@@ -815,9 +819,11 @@ def main():
 
         # Snippet round-trips (Surge/Loon/QX -> Clash)
         for label, payload in (("surge", surge_body), ("loon", loon_body), ("quanx", qx_body)):
-            state.rt_payload = payload
-            st_sn, _, sn_clash = http_get(f"{base_url}/sub?target=clash&new_name=true&url={rt2_src}")
-            assert_true(st_sn == 200 and len(yaml.safe_load(sn_clash)["proxies"]) >= 3, f"{label} snippet roundtrip failed: {st_sn} {sn_clash}")
+            state.rt_slots[label] = payload
+            sn_src = urllib.parse.quote(f"http://127.0.0.1:{mock_port}/rt-uris?slot={label}", safe="")
+            st_sn, _, sn_clash = http_get(f"{base_url}/sub?target=clash&new_name=true&url={sn_src}")
+            sn_parsed = yaml.safe_load(sn_clash)
+            assert_true(st_sn == 200 and len(sn_parsed.get("proxies", [])) >= 3, f"{label} snippet roundtrip failed: {st_sn} {sn_clash}")
 
         # 10. Log redaction verification
         stop_subconverter()
