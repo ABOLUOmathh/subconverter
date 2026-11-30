@@ -15,7 +15,7 @@ env:
 
 jobs:
   build:
-    if: ${{ secrets.DOCKER_USERNAME != '' }}
+    if: ${{ vars.ENABLE_DOCKER_PUBLISH == 'true' }}
     strategy:
       matrix:
         include:
@@ -90,7 +90,7 @@ jobs:
           retention-days: 1
 
   merge:
-    if: ${{ secrets.DOCKER_USERNAME != '' }}
+    if: ${{ vars.ENABLE_DOCKER_PUBLISH == 'true' }}
     name: Merge
     needs: build
     runs-on: ubuntu-latest
