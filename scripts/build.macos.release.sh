@@ -112,7 +112,7 @@ rm -f subconverter
 c++ -arch "${TARGET_ARCH}" -Xlinker -unexported_symbol -Xlinker "*" -o base/subconverter -framework CoreFoundation -framework Security $(find CMakeFiles/subconverter.dir/src/ -name "*.o") "$ZLIB_STATIC_LIB" "$PCRE2_STATIC_LIB" $(find . -name "*.a") -lcurl -O3
 
 file base/subconverter
-lipo -verify_arch "${TARGET_ARCH}" base/subconverter
+lipo base/subconverter -verify_arch "${TARGET_ARCH}"
 otool -L base/subconverter
 if otool -L base/subconverter | grep -Eq '/usr/local|/opt/homebrew'; then
     echo "ERROR: non-system dynamic library dependency detected in base/subconverter" >&2
